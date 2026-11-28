@@ -1,0 +1,38 @@
+# Шаблон GitHub Actions: пуш в main -> деплой на сервер по SSH.
+# Положить в репозиторий как .github/workflows/deploy.yml
+# Secrets (Settings -> Secrets and variables -> Actions):
+#   SSH_HOST, SSH_USER, SSH_KEY  — приватный ключ целиком, включая строки BEGIN/END
+#   APP_DIR, SERVICE_NAME        — можно как Variables, если не секретны
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Деплой по SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USER }}
+          key: ${{ secrets.SSH_KEY }}
+          script_stop: true
+          script: |
+            set -e
+            cd "${{ vars.APP_DIR }}"
+            git pull --ff-only
+            # Раскомментируй нужное для своего стека:
+            # npm ci && npm run build
+            # docker compose up -d --build
+            sudo systemctl restart "${{ vars.SERVICE_NAME }}"
+            sudo systemctl is-active "${{ vars.SERVICE_NAME }}"

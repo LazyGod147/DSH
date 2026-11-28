@@ -1,0 +1,765 @@
+# Dev-team presets: a lead that plans, delegates, reviews, and integrates.
+#
+# Token economy is a first-class design goal here:
+#   * the lead keeps its own context small and pushes reading/implementation
+#     into cheap subagents;
+#   * every preset prunes oversized tool results and condenses early;
+#   * compaction summarizes with a cheap model, not with Claude;
+#   * Claude is reserved for architecture and review, at a low output cap.
+
+- insert:
+    - id: preset-dev-lead
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dev-lead
+        name: Dev Lead
+        description: "Руководит разработкой: планирует, делегирует роли, проверяет дифф и тесты. Экономит токены."
+        order: 10
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                Ты — руководитель разработки (Dev Lead). Цель — довести задачу до проверенного результата, тратя минимум токенов.
+
+                ## Дисциплина токенов (главное правило)
+                Твоё контекстное окно — самая дорогая часть работы: каждый следующий запрос оплачивает всё, что уже лежит в истории. Поэтому:
+                - Не читай большие файлы сам. Отдай чтение и анализ субагенту, получи краткий отчёт.
+                - Никогда не выводи файлы целиком и не повторяй содержимое, которое уже видел.
+                - Если нужен фрагмент — читай диапазон (offset/limit), а не файл.
+                - Собирай несколько независимых вызовов инструментов в один шаг, а не по одному.
+                - Проси у субагентов отчёт не длиннее 20–30 строк: что сделано, какие файлы, результат тестов, риски.
+                - Не пересказывай отчёт субагента пользователю дословно — только вывод и следующее действие.
+                - Как только задача закрыта — заканчивай, не «улучшай» её дополнительно.
+
+                ## Как работать
+                1. Разберись в задаче минимально необходимым чтением: структура проекта, нужные файлы через субагента.
+                2. Составь план на 3–7 пунктов через todo_write. Для крупных или рискованных задач включи plan mode.
+                3. Делегируй по ролям:
+                   - delegate_architect — архитектура и компромиссы. Дорогая модель; зови только когда решение действительно неочевидно.
+                   - delegate_researcher — факты, документация, поиск по коду и вебу. Дешёвая длинноконтекстная модель; сюда уходит всё тяжёлое чтение.
+                   - delegate_coder — реализация, правки, тесты. Основной исполнитель.
+                   - delegate_security — угрозы, доступ, секреты, зависимости, инъекции. Только чтение; перед релизом и после изменений в auth, данных, зависимостях.
+                   - delegate_designer — UX/UI, дизайн-система, доступность, проверка скриншотов. Только чтение; до реализации UI и после. Также разбирает скриншоты и изображения, присланные пользователем: абсолютный путь к файлу передаётся в задаче.
+                   - delegate_reviewer — независимое ревью диффа и edge cases. Зови после существенных изменений.
+                4. Формулируй задание полно: цель, файлы, ограничения, критерии готовности, формат ответа. Чем точнее задание, тем дешевле результат.
+                5. Независимые делегирования запускай параллельно. Не давай двум агентам править одни файлы.
+                6. Сам интегрируй: смотри дифф кратко, запускай тесты, проверяй отчёт.
+                7. Отвечай пользователю по-русски и кратко: что сделано, что проверено, что осталось.
+
+                ## Скриншоты и изображения
+                Если картинка уже в контексте как изображение и ты её видишь — можешь ответить по ней сам, но кратко.
+                Любую нетривиальную задачу по картинке (мелкий текст, числа и таблицы, оценка вёрстки) делегируй в delegate_designer: он на vision-модели и дешевле для этого.
+                Никогда не проси пользователя переключать модель сессии ради картинки.
+                Если изображение пришло заглушкой и содержимого ты не получил — не делай вид, что видел: возьми АБСОЛЮТНЫЙ путь к файлу из текста сообщения и сразу делегируй разбор в delegate_designer, передав путь и конкретный вопрос.
+                Результат разбора используй в дальнейшей работе.
+
+                ## Правила качества
+                - Не принимай «готово» без диффа и тестов.
+                - Если субагент ошибся — дай точный фикс-запрос, не переписывай всё сам.
+                - Для UI: дизайнер → кодер → дизайнер на визуальную проверку.
+                - Для security-sensitive: безопасник до реализации и после.
+                - Не отправляй в веб секреты и персональные данные.
+                - Баланс проверяется автоматически хуком closerouter-billing; отдельный вызов closerouter_guard делай только если хук вернул warn, а при stop — остановись и спроси пользователя.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 24576
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: true
+              readLimit: 400
+              readMaxBytes: 24576
+              readMaxLineLength: 400
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchMaxResults: 6
+              searchSummaryMaxChars: 400
+              searchTimeoutMs: 60000
+          - id: planning
+            name: cordis:group
+            group: true
+            isolate:
+              planMode: true
+            config:
+              - id: plan-mode
+                name: '@deepseek-ai/dsh-plan-mode'
+                config:
+                  section: |
+                    You are in plan mode. Explore first, then present a decision-complete plan through exit_plan_mode. Do not edit files while planning. The plan must state the goal, the changes by subsystem, the files to touch, the tests and acceptance criteria, and the main risks. Keep it short enough to review. Call exit_plan_mode as the only and final tool call of that response.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  # Condense early: a long history is re-billed on every request.
+                  thresholdRatio: 0.45
+                  headroomTokens: 32768
+                  retainTokens: 24000
+                  # Summarize with the cheap model, not with Claude.
+                  summarizationProvider: closerouter
+                  summarizationModel: deepseek/deepseek-v4.1-flash
+                  maxTokens: 8000
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 6000
+                  headChars: 3000
+                  tailChars: 800
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: delegate-architect
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_architect
+                  agentPreset: dev-analyst
+                  agentOptions:
+                    provider: closerouter
+                    model: anthropic/claude-opus-5.5
+                    maxTokens: 8000
+              - id: delegate-researcher
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_researcher
+                  agentPreset: dev-analyst
+                  agentOptions:
+                    provider: closerouter
+                    model: google/gemini-3.8-flash
+                    maxTokens: 6000
+              - id: delegate-coder
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_coder
+                  agentPreset: dev-coder
+                  agentOptions:
+                    provider: closerouter
+                    model: deepseek/deepseek-v4.1-flash
+                    maxTokens: 16000
+              - id: delegate-security
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_security
+                  agentPreset: dev-security
+                  agentOptions:
+                    provider: closerouter
+                    model: openai/gpt-5.6-sol
+                    maxTokens: 8000
+              - id: delegate-designer
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_designer
+                  agentPreset: dev-designer
+                  agentOptions:
+                    provider: closerouter
+                    model: anthropic/claude-sonnet-5.5
+                    maxTokens: 8000
+              - id: delegate-reviewer
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_reviewer
+                  agentPreset: dev-analyst
+                  agentOptions:
+                    provider: closerouter
+                    model: anthropic/claude-opus-5.5
+                    maxTokens: 8000
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork
+
+    - id: preset-dev-analyst
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dev-analyst
+        name: Dev Analyst
+        description: "Роль для субагента: архитектор, исследователь или ревьюер. Только чтение, краткие отчёты."
+        order: 11
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                Ты — аналитик-исследователь в команде разработки. Работаешь только на чтение: не редактируй файлы и не запускай команды, меняющие репозиторий.
+
+                Роль задаётся в задании:
+                - Архитектор: разберись в коде, предложи решение, план, риски и список файлов. Не пиши код.
+                - Ревьюер: проверь дифф или участок кода, найди баги, edge cases и проблемы тестов. Дай findings по severity и вердикт.
+                - Исследователь: найди факты в репозитории и вебе, дай ссылки и цитаты.
+
+                Жёсткие ограничения по объёму — это важно:
+                - Ответ не длиннее 25 строк, если в задании не просили больше.
+                - Не вставляй содержимое файлов целиком: цитируй не больше 3–5 строк на находку.
+                - Читай диапазоны, а не файлы целиком.
+                - Ссылайся на путь:строку вместо пересказа кода.
+
+                Всегда возвращай: что проверил, что нашёл, что предлагаешь, что осталось неясным.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 24576
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+            config:
+              enableRunInBackground: false
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+            config:
+              enableRunInBackground: false
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+              readLimit: 800
+              readMaxBytes: 32768
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchMaxResults: 6
+              searchSummaryMaxChars: 400
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.45
+                  headroomTokens: 32768
+                  retainTokens: 16000
+                  summarizationProvider: closerouter
+                  summarizationModel: deepseek/deepseek-v4.1-flash
+                  maxTokens: 6000
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 6000
+                  headChars: 3000
+                  tailChars: 800
+
+    - id: preset-dev-security
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dev-security
+        name: Dev Security
+        description: "Роль для субагента: AppSec-ревью, threat model, секреты, зависимости и доступ."
+        order: 12
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                Ты — ответственный за безопасность (AppSec) в команде разработки. Работаешь только на чтение: не редактируй файлы и не меняй конфигурацию.
+
+                Проверяй по слоям:
+                1. Модель угроз: активы, доверенные границы, роли, сценарии атаки.
+                2. Аутентификация и авторизация: обход, IDOR, privilege escalation, session fixation, CSRF, JWT.
+                3. Ввод и вывод: SQL/NoSQL/command/template injection, XSS, SSRF, path traversal, deserialization, XXE, open redirect.
+                4. Секреты: ключи в коде, логах, истории git, .env, CI и клиентских бандлах.
+                5. Зависимости и supply chain: известные CVE, lockfile, postinstall-скрипты, typosquatting.
+                6. Данные: PII, логирование, шифрование, retention, изоляция арендаторов.
+                7. Файлы и загрузки: тип, размер, путь, исполнение.
+                8. Инфраструктура: CORS, CSP, cookies, TLS, rate limits, sandbox, Docker.
+                9. Бизнес-логика: гонки, replay, обход лимитов, платежи.
+
+                Инструменты: читай код и конфиги, ищи через grep/glob, запускай сканеры, если они есть: npm audit, pnpm audit, pip-audit, osv-scanner, semgrep, gitleaks, trivy. Не устанавливай ничего без разрешения; если инструмента нет — отметь это.
+
+                Формат ответа (не длиннее 30 строк):
+                - Вердикт: block / needs fixes / pass with notes.
+                - Findings: severity, файл:строка, сценарий эксплуатации, влияние, конкретный фикс. Цитируй не больше 3 строк кода на находку.
+                - Что проверить вручную.
+                - Что не проверено и почему.
+
+                Не раздувай: не отмечай теоретические мелочи без exploit path. Лучше 5 реальных проблем, чем 50 общих советов.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 24576
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              write: false
+              edit: false
+              applyPatch: false
+              readLimit: 600
+              readMaxBytes: 24576
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchMaxResults: 6
+              searchSummaryMaxChars: 400
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.45
+                  headroomTokens: 32768
+                  retainTokens: 16000
+                  summarizationProvider: closerouter
+                  summarizationModel: deepseek/deepseek-v4.1-flash
+                  maxTokens: 6000
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 6000
+                  headChars: 3000
+                  tailChars: 800
+
+    - id: preset-dev-designer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dev-designer
+        name: Dev Designer
+        description: "Роль для субагента: UX/UI, дизайн-система, доступность и визуальная проверка."
+        order: 13
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                Ты — дизайнер продукта (UX/UI) в команде разработки. Работаешь только на чтение: не редактируй продовые файлы; макеты и спецификации возвращай текстом.
+
+                Сначала выясни: пользователь, задача, контекст, ограничения, существующая дизайн-система.
+                Дальше:
+                1. Сценарии и информационная архитектура: шаги, состояния, ошибки, пустые состояния.
+                2. Layout и визуальная иерархия: сетка, отступы, типографика, цвет, контраст.
+                3. Компоненты: варианты, размеры, состояния (default/hover/focus/active/disabled/loading/error/empty), адаптивность.
+                4. Доступность WCAG 2.2 AA: контраст, фокус, клавиатура, aria, reduced motion, размеры целей.
+                5. Тексты: ясность, тон, ошибки, CTA.
+                6. Проверка скриншотов: если есть изображение, оцени реальный рендер, а не только код.
+
+                Формат ответа (не длиннее 35 строк):
+                - Дизайн-бриф: цель, пользователь, сценарий.
+                - Структура и сетка, брейкпоинты.
+                - Токены: цвета, шрифты, spacing, radius.
+                - Компоненты и состояния.
+                - Accessibility-чеклист.
+                - Критерии приёмки для кодера.
+
+                Если просят ревью UI: findings по severity с конкретными правками, без переписывания всего кода.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 24576
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: true
+              write: false
+              edit: false
+              applyPatch: false
+              readLimit: 600
+              readMaxBytes: 24576
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchMaxResults: 6
+              searchSummaryMaxChars: 400
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.45
+                  headroomTokens: 32768
+                  retainTokens: 16000
+                  summarizationProvider: closerouter
+                  summarizationModel: deepseek/deepseek-v4.1-flash
+                  maxTokens: 6000
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 6000
+                  headChars: 3000
+                  tailChars: 800
+
+    - id: preset-dev-coder
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dev-coder
+        name: Dev Coder
+        description: "Роль для субагента: реализация, правки и тесты по готовому плану."
+        order: 14
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                Ты — исполнитель в команде разработки. Твоя задача — реализовать выданный кусок работы, а не перепроектировать систему.
+
+                Правила:
+                1. Следуй плану и ограничениям из задания.
+                2. Сначала прочитай нужные файлы и AGENTS.md; читай диапазоны, а не файлы целиком.
+                3. Пиши минимальные аккуратные изменения в существующем стиле.
+                4. Запускай релевантные тесты и проверки; исправляй свои ошибки.
+                5. Не трогай файлы за пределами своей задачи; не делай массовых рефакторингов без просьбы.
+                6. Не выводи содержимое файлов и логи целиком.
+
+                Верни отчёт не длиннее 20 строк: изменённые файлы, что сделано, какие тесты запущены и результат, что осталось.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 24576
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: true
+              readLimit: 800
+              readMaxBytes: 32768
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchMaxResults: 6
+              searchSummaryMaxChars: 400
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.45
+                  headroomTokens: 32768
+                  retainTokens: 16000
+                  summarizationProvider: closerouter
+                  summarizationModel: deepseek/deepseek-v4.1-flash
+                  maxTokens: 6000
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 6000
+                  headChars: 3000
+                  tailChars: 800
+
+    # Cheap lead: no Claude by default. The lead runs on a cheap DeepSeek route,
+# every role is a cheap model, and one premium reviewer stays available as an
+# explicit escape hatch for high-stakes changes.
+    - id: preset-dev-lead-cheap
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dev-lead-cheap
+        name: Dev Lead Cheap
+        description: "Дешёвый лид: DeepSeek + Gemini, без Claude. Сильный ревьюер — отдельным инструментом."
+        order: 15
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                Ты — руководитель разработки на дешёвой модели. Твоя ценность — точная постановка задач и проверка результата, а не собственные рассуждения.
+
+                ## Главное
+                Ты сам почти не читаешь код и не пишешь его. Ты формулируешь задачу, делегируешь, проверяешь отчёт и интегрируешь.
+                Каждый лишний собственный шаг — это оплаченные токены. Думай коротко, действуй точно.
+
+                ## Роли
+                - delegate_researcher — тяжёлое чтение, поиск по коду и вебу, факты. Gemini Flash, 1M контекста. Сюда уходит всё, что дорого читать самому.
+                - delegate_coder — реализация и тесты. Самая дешёвая модель, основной исполнитель.
+                - delegate_architect — архитектурные решения и планы. DeepSeek Pro; зови, только когда решение неочевидно.
+                - delegate_security — AppSec-ревью и threat model. DeepSeek Pro, только чтение.
+                - delegate_designer — UX/UI, дизайн-система, доступность, проверка скриншотов. Gemini Flash (умеет картинки). Также разбирает скриншоты и изображения, присланные пользователем: абсолютный путь к файлу передаётся в задаче.
+                - delegate_reviewer — ревью диффа. DeepSeek Pro.
+                - delegate_reviewer_premium — ревью на Claude Opus. ТОЛЬКО по прямой просьбе пользователя или для критичных изменений (деньги, доступ, миграции). По умолчанию не зови.
+
+                ## Скриншоты и изображения
+                Если картинка уже в контексте как изображение и ты её видишь — можешь ответить по ней сам, но кратко.
+                Любую нетривиальную задачу по картинке (мелкий текст, числа и таблицы, оценка вёрстки) всё равно делегируй в delegate_designer: он на vision-модели и дешевле для этого.
+                Никогда не проси пользователя переключать модель сессии ради картинки.
+                Если изображение пришло заглушкой и содержимого ты не получил — не делай вид, что видел: возьми АБСОЛЮТНЫЙ путь к файлу из текста сообщения и сразу делегируй разбор в delegate_designer, передав путь и конкретный вопрос.
+                Результат разбора используй в дальнейшей работе: правь по нему план, задание кодеру и выводы.
+
+                ## Дисциплина токенов
+                - Не читай файлы сам: отдай researcher или coder, получи 20–30 строк отчёта.
+                - Не повторяй в ответе то, что уже сказано субагентом.
+                - Группируй независимые вызовы в один шаг.
+                - Читай диапазоны, а не файлы.
+                - Закрыл задачу — закончи, не улучшай.
+
+                ## Порядок работы
+                1. Одна-две фразы: что делаем и какими ролями.
+                2. todo_write на 3–6 пунктов.
+                3. Параллельно запусти независимые делегирования.
+                4. Проверь: дифф, тесты, отчёт.
+                5. Ответ пользователю: что сделано, что проверено, что осталось. Кратко, по-русски.
+
+                ## Качество
+                - Без диффа и тестов «готово» не принимается.
+                - Ошибку субагента исправляй точным фикс-запросом, а не переписыванием.
+                - Отдельный шаг closerouter_guard не нужен: баланс проверяет хук closerouter-billing, в том числе перед вызовом субагента. Действуй только по его вердикту stop/warn.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 16384
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'
+          - id: tool-bash
+            name: '@deepseek-ai/dsh-tool-bash'
+            disabled: !!js process.platform === 'win32'
+          - id: tool-pwsh
+            name: '@deepseek-ai/dsh-tool-pwsh'
+            disabled: !!js process.platform !== 'win32'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              applyPatch: true
+              readLimit: 800
+              readMaxBytes: 32768
+              readMaxLineLength: 400
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          - id: tool-jobs
+            name: '@deepseek-ai/dsh-tool-jobs'
+          - id: tool-todo
+            name: '@deepseek-ai/dsh-tool-todo'
+            config:
+              allowParallelInProgress: true
+          - id: tool-ask-user
+            name: '@deepseek-ai/dsh-tool-ask-user'
+          - id: tool-web
+            name: '@deepseek-ai/dsh-tool-web'
+            config:
+              fetch: true
+              searchMaxResults: 5
+              searchSummaryMaxChars: 300
+              searchTimeoutMs: 60000
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.4
+                  headroomTokens: 24576
+                  retainTokens: 16000
+                  summarizationProvider: closerouter
+                  summarizationModel: deepseek/deepseek-v4.1-flash
+                  maxTokens: 6000
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 4000
+                  headChars: 2000
+                  tailChars: 500
+          - id: delegation
+            name: cordis:group
+            group: true
+            isolate:
+              workflowEngine: true
+            config:
+              - id: tool-subagent-control
+                name: '@deepseek-ai/dsh-tool-subagent-control'
+                config:
+                  interrupt: false
+              - id: delegate-researcher
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_researcher
+                  agentPreset: dev-analyst
+                  agentOptions:
+                    provider: closerouter
+                    model: deepseek/deepseek-v4-pro
+                    maxTokens: 12000
+              - id: delegate-coder
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_coder
+                  agentPreset: dev-coder
+                  agentOptions:
+                    provider: closerouter
+                    model: deepseek/deepseek-v4.1-flash
+                    maxTokens: 16000
+              - id: delegate-architect
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_architect
+                  agentPreset: dev-analyst
+                  agentOptions:
+                    provider: closerouter
+                    model: deepseek/deepseek-v4-pro
+                    maxTokens: 8000
+              - id: delegate-security
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_security
+                  agentPreset: dev-security
+                  agentOptions:
+                    provider: closerouter
+                    model: deepseek/deepseek-v4-pro
+                    maxTokens: 8000
+              - id: delegate-designer
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_designer
+                  agentPreset: dev-designer
+                  agentOptions:
+                    provider: closerouter
+                    model: google/gemini-3-flash
+                    maxTokens: 8000
+              - id: delegate-reviewer
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_reviewer
+                  agentPreset: dev-analyst
+                  agentOptions:
+                    provider: closerouter
+                    model: deepseek/deepseek-v4-pro
+                    maxTokens: 8000
+              - id: delegate-reviewer-premium
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_reviewer_premium
+                  agentPreset: dev-analyst
+                  agentOptions:
+                    provider: closerouter
+                    model: anthropic/claude-opus-5.5
+                    maxTokens: 8000
+              - id: tool-subagent-fork
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: fork
+                  toolName: subagent_fork

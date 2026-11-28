@@ -1,0 +1,11 @@
+# CloseRouter billing: balance and spend tools, a browser balance chip, and a
+# low-balance guard on delegation.
+- insert:
+    - id: closerouter-billing
+      name: '@local/dsh-closerouter-billing'
+      config:
+        apiKeyEnv: CLOSEROUTER_API_KEY
+        baseURL: https://api.closerouter.dev/v1
+        # Delegation is blocked at or below this balance. Set guardEnabled: false to disable.
+        stopBalanceUsd: 0.25
+        guardEnabled: true
