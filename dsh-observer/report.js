@@ -3,10 +3,12 @@
  * cumulative `REPORT.md`.
  *
  * The report is built deterministically from the journal — no model is called.
- * Its whole point is deduplication: a recommendation is printed in full once,
- * on the session that first sees the problem, and afterwards only as a compact
- * counter line. A problem that stops appearing for RESOLVE_AFTER_SESSIONS
- * completed sessions is marked `resolved` and listed as "похоже исправлено".
+ * Its whole point is deduplication: a recommendation is announced in full once,
+ * on the session that first sees the problem, and never again as "new". The
+ * text itself is persisted per item (`recommendation`) and re-rendered forever
+ * in the durable reference section, so it can never be lost by a rewrite. A
+ * problem that stops appearing for RESOLVE_AFTER_SESSIONS completed sessions is
+ * marked `resolved` and listed as "похоже исправлено".
  */
 
 import { loadIssues } from './store.js'
@@ -30,6 +32,8 @@ export const RESOLVE_AFTER_SESSIONS = 3
 export const RECENT_SESSIONS = 5
 /** Recommendation key when the category has no table entry. */
 const FALLBACK_RECOMMENDATION = 'Разобрать пример из журнала и закрыть проблему через observer_resolve.'
+/** Excerpt cap stored in the registry (characters). */
+export const EXCERPT_LIMIT = 200
 
 /** Paths of the two report files inside a journal directory. */
 export function reportPaths(journalDir) {
@@ -45,6 +49,16 @@ export function reportPaths(journalDir) {
 export function recommendationFor(category) {
   const key = typeof category === 'string' ? category : ''
   return RECOMMENDATIONS[key] || FALLBACK_RECOMMENDATION
+}
+
+/** One-line, length-capped excerpt for the registry. */
+function shortExcerpt(value) {
+  return oneLine(value).slice(0, EXCERPT_LIMIT)
+}
+
+/** String array without duplicates or empties. */
+function stringList(value) {
+  return Array.isArray(value) ? value.filter((entry) => typeof entry === 'string' && entry !== '') : []
 }
 
 /**
@@ -135,14 +149,24 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
   const fresh = []
   const ongoing = []
   const resolvedNow = []
+  // Items recorded before this call: a repeated run for the SAME session must
+  // rebuild `fresh` the same way, so the report is reproducible (idempotency).
+  const knownBefore = new Set(Object.keys(data.items))
 
   for (const issue of issues) {
     if (!issue || typeof issue !== 'object') continue
     const key = recommendationKey(issue)
     const category = typeof issue.category === 'string' && issue.category !== '' ? issue.category : 'unknown'
     const sessions = Array.isArray(issue.sessions) ? issue.sessions.filter((id) => typeof id === 'string' && id !== '') : []
+    const tools = stringList(issue.tools)
+    const excerpt = shortExcerpt(issue.excerpt)
     let item = data.items[key]
     const isNew = !item
+    // A problem is announced exactly once — on the first session that sees it.
+    // Repeated runs for that same session keep the announcement (idempotency);
+    // any later session only gets a counter line, while the text stays in the
+    // durable reference section.
+    const announcedNow = !knownBefore.has(key) || (sessionId !== null && item.firstSeenSession === sessionId)
     if (isNew) {
       item = {
         category,
@@ -153,6 +177,12 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
         occurrences: 0,
         reportedIn: [],
         status: 'open',
+        // Durable reference: the text is decided once, on first sight, and is
+        // never recomputed, so a later rewrite of REPORT.md cannot lose it.
+        recommendation: recommendationFor(category),
+        tools: tools.slice(),
+        excerpt,
+        firstSeenSession: sessions.length > 0 ? sessions[0] : sessionId || null,
       }
       data.items[key] = item
       order.push(key)
@@ -161,12 +191,18 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
     item.severity = item.severity || issue.severity || 'low'
     item.firstSeen = item.firstSeen || issue.firstSeen || now
     item.lastSeen = issue.lastSeen || item.lastSeen || now
+    // Text and provenance are filled once and then left alone; only a registry
+    // written by an older version (no field at all) is completed here.
+    if (typeof item.recommendation !== 'string' || item.recommendation === '') item.recommendation = recommendationFor(item.category)
+    if (typeof item.excerpt !== 'string') item.excerpt = excerpt
+    if (!Array.isArray(item.tools)) item.tools = tools.slice()
+    if (item.firstSeenSession == null) item.firstSeenSession = sessions.length > 0 ? sessions[0] : sessionId || null
     item.occurrences = Math.max(Number(item.occurrences) || 0, Number(issue.count) || 0)
     item.sessions = unique([...(Array.isArray(item.sessions) ? item.sessions : []), ...sessions])
     if (!Array.isArray(item.reportedIn)) item.reportedIn = []
     item.status = 'open'
 
-    if (isNew) {
+    if (announcedNow) {
       if (sessionId && !item.reportedIn.includes(sessionId)) item.reportedIn.push(sessionId)
       fresh.push({ key, ...item })
     } else {
@@ -204,6 +240,12 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
   return { registry: data, fresh, ongoing, resolved: resolvedNow, order }
 }
 
+/** Recommendation text of one item: the persisted copy, else the table. */
+export function itemRecommendation(item) {
+  if (item && typeof item.recommendation === 'string' && item.recommendation !== '') return item.recommendation
+  return recommendationFor(item ? item.category : '')
+}
+
 /** Full block for a category seen for the first time. */
 function freshBlock(item) {
   const lines = []
@@ -212,8 +254,25 @@ function freshBlock(item) {
   lines.push(`Встречалось: ${item.occurrences} раз(а) в ${item.sessions.length} сессии(ях); впервые ${day(item.firstSeen)}, последний раз ${day(item.lastSeen)}.`)
   if (item.excerpt) lines.push(`Пример: ${oneLine(item.excerpt).slice(0, 200)}`)
   lines.push('')
-  lines.push(`Рекомендация: ${recommendationFor(item.category)}`)
+  lines.push(`Рекомендация: ${itemRecommendation(item)}`)
   return lines.join('\n')
+}
+
+/**
+ * Durable reference block (2-3 lines) for one registry item: number, severity,
+ * category, status, counters and the recommendation text. Rebuilt from the
+ * registry on every render, so the text survives any number of rewrites.
+ */
+export function referenceBlock(item, index) {
+  const number = Number.isInteger(index) ? index + 1 : 1
+  const status = item.status === 'resolved' ? 'resolved' : 'open'
+  const tools = stringList(item.tools)
+  const where = tools.length > 0 ? ` · инструмент: ${tools.join(', ')}` : ''
+  const session = typeof item.firstSeenSession === 'string' && item.firstSeenSession !== '' ? item.firstSeenSession : '—'
+  return [
+    `${number}. [${item.severity || 'low'}] ${item.category} — ${status}, ${Number(item.occurrences) || 0} раз(а) в ${stringList(item.sessions).length} сессии(ях), впервые ${day(item.firstSeen)} (сессия ${session})${where}`,
+    `   Рекомендация: ${itemRecommendation(item)}`,
+  ].join('\n')
 }
 
 /** Compact counter line for a problem already reported earlier. */
@@ -255,6 +314,25 @@ export function renderReport({ sessionId = null, cwd = null, merged, now = new D
   }
   lines.push('')
 
+  // Durable reference: every registry item in `order`, text included. This
+  // section is why a recommendation can never disappear from the file again.
+  lines.push('## Все выданные рекомендации')
+  lines.push('')
+  if (all.length === 0) {
+    lines.push('Пусто.')
+  } else {
+    const ordered = []
+    for (const key of Array.isArray(merged.order) ? merged.order : []) {
+      if (items[key] && !ordered.some((entry) => entry.key === key)) ordered.push({ key, ...items[key] })
+    }
+    for (const item of all) if (!ordered.some((entry) => entry.key === item.key)) ordered.push(item)
+    ordered.forEach((item, index) => {
+      if (index > 0) lines.push('')
+      lines.push(referenceBlock(item, index))
+    })
+  }
+  lines.push('')
+
   lines.push('## Открыто давно (без повторов)')
   lines.push('')
   if (merged.ongoing.length === 0) lines.push('Пусто.')
@@ -290,6 +368,20 @@ export function renderReport({ sessionId = null, cwd = null, merged, now = new D
 }
 
 /**
+ * Report text without its volatile marks (timestamps and the session ids of
+ * the "recent sessions" footer). A re-flush of the same session changes only
+ * these, so it must leave the file alone.
+ */
+function stableText(value) {
+  return value
+    .split('\n')
+    .filter((line) => !line.startsWith('Обновлён:'))
+    .filter((line) => !line.startsWith('- ') || !line.includes(' · '))
+    .map((line) => line.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z?/g, '<ts>').replace(/\d{4}-\d{2}-\d{2}/g, '<date>'))
+    .join('\n')
+}
+
+/**
  * Build (and persist) the report for one finished session. Any error is
  * reported to the caller and never thrown further.
  *
@@ -314,17 +406,11 @@ export function writeSessionReport(journalDir, { sessionId = null, cwd = null, n
   } catch {
     previous = null
   }
-  // Only timestamps are volatile; when they are the sole difference the report
-  // is left untouched so its mtime keeps meaning "content changed".
+  // Only timestamps and the "recent sessions" footer are volatile; when they
+  // are the sole difference the report is left untouched so its mtime keeps
+  // meaning "content changed".
   let changed = previous !== text
-  if (changed && typeof previous === 'string') {
-    const stable = (value) => value
-      .split('\n')
-      .filter((line) => !line.startsWith('Обновлён:'))
-      .map((line) => line.replace(/\d{4}-\d{2}-\d{2}T[\d:.]+Z?/g, '<ts>').replace(/\d{4}-\d{2}-\d{2}/g, '<date>'))
-      .join('\n')
-    changed = stable(previous) !== stable(text)
-  }
+  if (changed && typeof previous === 'string') changed = stableText(previous) !== stableText(text)
   if (changed) writeAtomic(paths.report, `${paths.report}.tmp`, text)
 
   const open = Object.values(merged.registry.items || {}).filter((item) => item.status !== 'resolved').length

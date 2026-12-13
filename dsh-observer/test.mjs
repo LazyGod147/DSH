@@ -786,7 +786,7 @@ await run('report: first session prints both categories as FULL blocks', async (
   }
 })
 
-await run('report: second session with the same categories does NOT repeat the recommendation text', async () => {
+await run('report: second session does NOT announce the problem again, text stays in the reference', async () => {
   const dir = tmpDir()
   const local = mountWithService(undefined, null)
   await runSession(local, {
@@ -800,7 +800,9 @@ await run('report: second session with the same categories does NOT repeat the r
     events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']],
   })
   const text = readReport(dir)
-  assert(!text.includes('Рекомендация: '), `no repeated recommendation, got:\n${text}`)
+  assert(!text.includes('### sandbox_denied'), `no repeated full block, got:\n${text}`)
+  assert(text.includes('## Все выданные рекомендации'), 'durable reference section')
+  assert(text.includes('Рекомендация: Писать только в рабочую область сессии'), 'text kept in the reference')
   assert(text.includes('## Открыто давно (без повторов)'), 'compact section')
   assert(/- \[high\] sandbox_denied — открыто 2 сессии, 2 раз, впервые \d{4}-\d{2}-\d{2}/.test(text), text)
   assert(text.includes('Новых проблем нет'), 'nothing new in session B')
@@ -818,7 +820,9 @@ await run('report: third session with a NEW category -> new full block, old ones
   assert(text.includes('Рекомендация: '), 'recommendation printed for the new one')
   assert(!text.includes('### sandbox_denied'), 'old category is not a full block any more')
   assert(/- \[high\] sandbox_denied — открыто 3 сессии, 3 раз/.test(text), 'old category is a compact counter line')
-  assert((text.match(/Рекомендация: /g) || []).length === 1, 'exactly one recommendation text')
+  // One text in the full block, one in the durable reference — per problem.
+  assert((text.match(/^Рекомендация: /gm) || []).length === 1, 'exactly one full-block recommendation text')
+  assert((text.match(/^   Рекомендация: /gm) || []).length === 2, 'both texts in the durable reference')
 })
 
 await run('report: a problem absent for 3 sessions becomes resolved ("похоже исправлено")', async () => {
@@ -906,6 +910,102 @@ await run('report: registry survives a corrupt recommendations.json', async () =
   const registry = loadRecommendations(path.join(dir, 'dsh-observations'))
   assert(Object.keys(registry.items).length === 1, 'registry rebuilt')
   assert(readReport(dir).includes('## Отчёт наблюдателя DSH') || readReport(dir).startsWith('# Отчёт'), 'report written')
+})
+
+/** Section body of `## title` (up to the next `## `), or '' when absent. */
+function section(text, title) {
+  const head = `## ${title}`
+  const start = text.indexOf(head)
+  if (start === -1) return ''
+  const rest = text.slice(start + head.length)
+  const end = rest.indexOf('\n## ')
+  return end === -1 ? rest : rest.slice(0, end)
+}
+
+await run('report: recommendation text survives the second session (durable reference)', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  const denial = ['pwsh', '[sandbox: file access denied under workspace-write mode]']
+  await runSession(local, { id: 'sess-a', cwd: dir, events: [denial] })
+  const first = readReport(dir)
+  const text = 'Писать только в рабочую область сессии'
+  assert(section(first, 'Новое в этой сессии').includes(`Рекомендация: ${text}`), `full block in session A:\n${first}`)
+  assert(section(first, 'Все выданные рекомендации').includes(text), `reference in session A:\n${first}`)
+
+  await runSession(local, { id: 'sess-b', cwd: dir, events: [denial] })
+  const second = readReport(dir)
+  const reference = section(second, 'Все выданные рекомендации')
+  assert(reference.includes(text), `text still present after session B:\n${second}`)
+  assert(/1\. \[high\] sandbox_denied — open, 2 раз/.test(reference), `reference counters:\n${reference}`)
+  // "Открыто давно" carries the counter only, no recommendation text.
+  const stale = section(second, 'Открыто давно (без повторов)')
+  assert(/- \[high\] sandbox_denied — открыто 2 сессии/.test(stale), `counter line:\n${stale}`)
+  assert(!stale.includes('Рекомендация:'), `no text in the counter section:\n${stale}`)
+  assert(!stale.includes('### '), 'no full block in the counter section')
+})
+
+await run('report: "Новое в этой сессии" is empty after the second session', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  const denial = ['pwsh', '[sandbox: file access denied under workspace-write mode]']
+  await runSession(local, { id: 'sess-a', cwd: dir, events: [denial] })
+  await runSession(local, { id: 'sess-b', cwd: dir, events: [denial] })
+  const fresh = section(readReport(dir), 'Новое в этой сессии')
+  assert(fresh.includes('Новых проблем нет'), `nothing new after session B:\n${fresh}`)
+  assert(!fresh.includes('Рекомендация:'), `no recommendation announced again:\n${fresh}`)
+  assert(!fresh.includes('### '), `no full block again:\n${fresh}`)
+})
+
+await run('report: `recommendation` is persisted once and never changes', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  const denial = ['pwsh', '[sandbox: file access denied under workspace-write mode]']
+  await runSession(local, { id: 'sess-a', cwd: dir, events: [denial] })
+  const registryPath = reportPaths(path.join(dir, 'dsh-observations')).recommendations
+  const first = loadRecommendations(path.join(dir, 'dsh-observations'))
+  const itemA = Object.values(first.items)[0]
+  assert(typeof itemA.recommendation === 'string' && itemA.recommendation.includes('Писать только в рабочую область'), 'recommendation stored')
+  assert(Array.isArray(itemA.tools) && itemA.tools.includes('pwsh'), `tools stored, got ${itemA.tools}`)
+  assert(typeof itemA.excerpt === 'string' && itemA.excerpt.length > 0 && itemA.excerpt.length <= 200, 'excerpt stored, <=200 chars')
+  assert(itemA.firstSeenSession === 'sess-a', `firstSeenSession, got ${itemA.firstSeenSession}`)
+
+  // A later run must not recompute the text, even if the registry was edited.
+  const edited = JSON.parse(fs.readFileSync(registryPath, 'utf8'))
+  const key = Object.keys(edited.items)[0]
+  edited.items[key].recommendation = 'Ручная правка рекомендации.'
+  fs.writeFileSync(registryPath, `${JSON.stringify(edited, null, 2)}\n`, 'utf8')
+  await runSession(local, { id: 'sess-b', cwd: dir, events: [denial] })
+  const second = loadRecommendations(path.join(dir, 'dsh-observations'))
+  assert(second.items[key].recommendation === 'Ручная правка рекомендации.', `persisted text kept, got ${second.items[key].recommendation}`)
+  assert(readReport(dir).includes('Рекомендация: Ручная правка рекомендации.'), 'report uses the persisted text')
+})
+
+await run('report: a resolved problem keeps its text in the reference with status resolved', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, { id: 'sess-a', cwd: dir, events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']] })
+  for (const id of ['sess-b', 'sess-c', 'sess-d']) {
+    await runSession(local, { id, cwd: dir, events: [['pwsh', 'CommandNotFoundException']] })
+  }
+  const text = readReport(dir)
+  const reference = section(text, 'Все выданные рекомендации')
+  const line = reference.split('\n').find((entry) => entry.includes('sandbox_denied'))
+  assert(line && line.includes('— resolved,'), `resolved status in the reference, got: ${line}`)
+  assert(reference.includes('Рекомендация: Писать только в рабочую область сессии'), 'text kept for the resolved one')
+  assert(section(text, 'Похоже исправлено').includes('похоже исправлено'), 'resolved section still there')
+})
+
+await run('report: a re-render with no changes leaves the file and its mtime alone', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, { id: 'sess-a', cwd: dir, events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']] })
+  const reportPath = reportPaths(path.join(dir, 'dsh-observations')).report
+  const before = fs.readFileSync(reportPath, 'utf8')
+  const mtimeBefore = fs.statSync(reportPath).mtimeMs
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  await local.events.get('session/flush')[0](fakeSession('sess-a', dir))
+  assert(fs.statSync(reportPath).mtimeMs === mtimeBefore, 'mtime unchanged')
+  assert(fs.readFileSync(reportPath, 'utf8') === before, 'content unchanged')
 })
 
 /* ---------------------------------------------------------------- teardown */
