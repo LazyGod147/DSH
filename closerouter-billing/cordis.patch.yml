@@ -1,5 +1,5 @@
-# CloseRouter billing: balance and spend tools, a browser balance chip, and a
-# low-balance guard on delegation.
+# CloseRouter billing: balance and spend tools, a browser balance chip, a
+# low-balance guard on delegation, and a hard per-task spend brake.
 - insert:
     - id: closerouter-billing
       name: '@local/dsh-closerouter-billing'
@@ -12,3 +12,8 @@
         # механически отклонять wait_agent с timeout_ms больше лимита (защита от простоя)
         waitTimeoutGuard: true
         waitTimeoutMaxMs: 60000
+        # Жёсткий бюджет на задачу в USD: ход обрывается, лид получает уведомление.
+        # Рабочее значение живёт в budget.config.json (инструмент closerouter_budget),
+        # это лишь запасной вариант, когда файла нет. 0 выключает тормоз.
+        taskLimitUsd: 0.5
+        budgetEnabled: true

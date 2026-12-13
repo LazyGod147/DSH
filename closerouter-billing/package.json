@@ -9,6 +9,7 @@
   },
   "files": [
     "index.js",
+    "budget.js",
     "client.js",
     "cordis.patch.yml"
   ],

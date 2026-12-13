@@ -9,6 +9,21 @@
 
 import { createRequire } from 'node:module'
 
+import {
+  SOURCE_FORM,
+  SOURCE_KIND,
+  clip,
+  createConfigReader,
+  createTaskLedger,
+  decideToolAccess,
+  decideTaskBudget,
+  formatBudgetNotice,
+  isActiveLimit,
+  saveConfig,
+  startsNewTask,
+  taskLabelOf,
+} from './budget.js'
+
 export const name = 'closerouter-billing'
 
 export const inject = ['tools', 'connection']
@@ -228,6 +243,105 @@ function isoDate(daysAgo) {
   return new Date(Date.now() - daysAgo * 86400000).toISOString().slice(0, 10)
 }
 
+/** stderr only: brake diagnostics never break a turn. */
+function warn(scope, error) {
+  try {
+    const message = error !== null && error !== undefined && typeof error.message === 'string'
+      ? error.message
+      : String(error)
+    process.stderr.write(`[closerouter-billing] ${scope}: ${message}\n`)
+  } catch {
+    // Diagnostics are best-effort.
+  }
+}
+
+/**
+ * A user message carrying the registered `schedule`/`notice` source. Same shape
+ * `createUserMessage` produces; built by hand so the plugin needs no import.
+ */
+function noticeMessage(text, summary) {
+  let id
+  try {
+    id = globalThis.crypto.randomUUID()
+  } catch {
+    id = `notice-${Date.now()}-${Math.random().toString(36).slice(2)}`
+  }
+  return {
+    id,
+    role: 'user',
+    content: [{ type: 'text', text }],
+    source: { kind: SOURCE_KIND, form: SOURCE_FORM, summary: clip(summary) },
+  }
+}
+
+/** The factory from the `llm` service or the module, else null. */
+async function resolveMessageFactory(ctx) {
+  try {
+    const service = ctx.get('llm')
+    if (service !== null && service !== undefined && typeof service.createUserMessage === 'function') {
+      return service.createUserMessage.bind(service)
+    }
+  } catch {
+    // Missing service: try the module.
+  }
+  try {
+    const mod = await import('@deepseek-ai/dsh-llm')
+    const factory = mod?.createUserMessage ?? mod?.default?.createUserMessage
+    if (typeof factory === 'function') return factory
+  } catch {
+    // Not resolvable from a workspace plugin: the manual shape is enough.
+  }
+  return null
+}
+
+/** Build the notice through the factory when there is one, else by hand. */
+async function buildNotice(ctx, text, summary) {
+  const factory = await resolveMessageFactory(ctx)
+  if (factory === null) return noticeMessage(text, summary)
+  try {
+    const message = factory({ content: [{ type: 'text', text }], source: { kind: SOURCE_KIND, form: SOURCE_FORM, summary: clip(summary) } })
+    if (message !== null && typeof message === 'object' && typeof message.id === 'string') return message
+  } catch {
+    // A failing factory must not lose the notice.
+  }
+  return noticeMessage(text, summary)
+}
+
+/** The live agent of one session id, or undefined. */
+function agentOf(ctx, sessionId) {
+  if (typeof sessionId !== 'string' || sessionId === '') return undefined
+  try {
+    const service = ctx.get('agents')
+    if (service === null || service === undefined || typeof service.get !== 'function') return undefined
+    const agent = service.get(sessionId)
+    return agent !== null && agent !== undefined && typeof agent.followup === 'function' ? agent : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Deliver the budget notice to the parent (lead) session when this one has a
+ * parent, and to this session otherwise. Never throws: a delivery problem is
+ * a stderr line, not a broken turn.
+ */
+async function deliverBudgetNotice(ctx, agent, text, summary) {
+  try {
+    const parentId = agent?.session?.header?.parentSession
+    const target = agentOf(ctx, parentId) ?? agent
+    if (target === undefined || typeof target.followup !== 'function') {
+      warn('budget-notice', new Error('no agent with followup for the notice'))
+      return false
+    }
+    const message = await buildNotice(ctx, text, summary)
+    target.followup(message)
+    return true
+  } catch (error) {
+    warn('budget-notice', error)
+    return false
+  }
+}
+
 function sliceOf(payload, dimension) {
   if (payload === undefined || payload === null || typeof payload !== 'object') return []
   const rows = payload[`by_${dimension}`]
@@ -440,6 +554,14 @@ export function apply(ctx, config = {}) {
       && config.waitTimeoutMaxMs > 0
         ? config.waitTimeoutMaxMs
         : waitTimeoutGuard.DEFAULT_MAX_WAIT_TIMEOUT_MS,
+    // `budget.config.json` next to the plugin sources owns the cap; the config
+    // entry is only a fallback for a deployment without that file.
+    budgetDir: typeof config.budgetDir === 'string' && config.budgetDir !== '' ? config.budgetDir : undefined,
+    taskLimitUsd:
+      typeof config.taskLimitUsd === 'number' && Number.isFinite(config.taskLimitUsd)
+        ? config.taskLimitUsd
+        : undefined,
+    budgetEnabled: config.budgetEnabled !== false,
   }
 
   const reader = createReader(ctx, options)
@@ -660,6 +782,217 @@ export function apply(ctx, config = {}) {
       value.text = text
       return value
     },
+  })
+
+  // ---- per-task spend brake ---------------------------------------------
+  // One task = the work between two user messages. Spend is the gateway's
+  // lifetime `total_usage` delta since the task opened, because `/credits`
+  // reports no per-task figure. The ledger, the cap file and the decision are
+  // in budget.js; this block only feeds them and acts on the verdict.
+  const ledger = createTaskLedger()
+  // Re-read the cap only when the file actually changed: this runs on every
+  // pre-step and pre-execute.
+  const readConfig = createConfigReader(options.budgetDir)
+
+  /** The cap in force: the settings file wins, then the config entry. */
+  function taskLimit() {
+    try {
+      const stored = readConfig()
+      if (typeof stored.taskLimitUsd === 'number') return stored.taskLimitUsd
+    } catch (error) {
+      warn('budget-config', error)
+    }
+    return options.taskLimitUsd ?? 0.5
+  }
+
+  /** Open a task with the current lifetime spend as its baseline. */
+  async function startTask(label) {
+    let baseline
+    try {
+      // Forced: the 30 s cache would hand the baseline back as the first reading.
+      baseline = (await reader.fetchCredits(true)).totalUsageUsd
+    } catch (error) {
+      // Fail-open: an unknown baseline keeps the task unlimited until the next one.
+      warn('budget-baseline', error)
+      baseline = undefined
+    }
+    ledger.start(label, baseline)
+  }
+
+  /**
+   * One budget check. Returns the verdict plus the snapshot that produced it;
+   * a read failure yields `spentUsd: null`, which never stops anything.
+   */
+  async function checkBudget() {
+    const limitUsd = taskLimit()
+    if (!options.budgetEnabled || !isActiveLimit(limitUsd)) {
+      return { limitUsd, spentUsd: null, over: false, shouldStopNow: false }
+    }
+    const current = ledger.current
+    if (current === undefined) return { limitUsd, spentUsd: null, over: false, shouldStopNow: false, spendUnknown: true }
+    let totalUsageUsd
+    try {
+      // Forced: a cached reading is up to 30 s stale, which is exactly the spend
+      // that must be caught before the next model call.
+      totalUsageUsd = (await reader.fetchCredits(true)).totalUsageUsd
+    } catch (error) {
+      ledger.markSpendUnknown()
+      warn('budget-check', error)
+      return { limitUsd, spentUsd: null, over: false, shouldStopNow: false, spendUnknown: true }
+    }
+    const spentUsd = ledger.spentUsd(totalUsageUsd)
+    const verdict = decideTaskBudget({
+      spentUsd,
+      limitUsd,
+      alreadyStopped: current.stopped,
+      spendUnknown: current.spendUnknown,
+      cancelledThisTurn: current.cancelledThisTurn,
+    })
+    return { limitUsd, spentUsd, ...verdict }
+  }
+
+  /**
+   * Interrupt the turn and warn the lead. Two guards: `claimStop` keeps the
+   * stop to one per task, `claimCancel` keeps the cancel to one per turn — a
+   * cap change re-arms the stop but must not cancel (and notify) again.
+   */
+  function tripBrake(agent, verdict) {
+    if (!ledger.claimStop()) return
+    if (!ledger.claimCancel()) return
+    const notice = formatBudgetNotice({
+      spentUsd: verdict.spentUsd,
+      limitUsd: verdict.limitUsd,
+      taskLabel: ledger.current?.label,
+    })
+    try {
+      if (agent !== null && agent !== undefined && typeof agent.cancel === 'function') {
+        agent.cancel({ kind: 'hook', reason: clip(notice.summary) })
+      }
+    } catch (error) {
+      warn('budget-cancel', error)
+    }
+    // Detached on purpose: delivery is a notification, not part of the decision.
+    void deliverBudgetNotice(ctx, agent, notice.text, notice.summary)
+  }
+
+  const BUDGET_DESCRIPTION
+    = 'Show or set the hard per-task spend cap in USD. Without arguments it reports the cap, the spend of the current task and what is left; with limit_usd it saves the new cap to budget.config.json (0 or a negative number turns the brake off).'
+
+  ctx.tools.register({
+    name: 'closerouter_budget',
+    description: BUDGET_DESCRIPTION,
+    parameters: {
+      type: 'object',
+      properties: {
+        limit_usd: {
+          type: 'number',
+          description: 'New per-task cap in USD. 0 or negative disables the brake.',
+        },
+      },
+    },
+    output: {
+      schema: textOutput(
+        {
+          limitUsd: { type: 'number' },
+          spentUsd: { type: 'number' },
+          remainingUsd: { type: 'number' },
+          enabled: { type: 'boolean' },
+          saved: { type: 'boolean' },
+        },
+        ['limitUsd', 'enabled'],
+      ),
+      render: textRender,
+    },
+    async execute(args) {
+      const value = {}
+      const requested = args?.limit_usd
+      if (typeof requested === 'number' && Number.isFinite(requested)) {
+        const saved = saveConfig({ taskLimitUsd: requested }, options.budgetDir)
+        value.saved = true
+        value.limitUsd = saved.taskLimitUsd
+        // A new cap re-arms the stop so tools may block again, but this turn's
+        // cancel stays spent: no second cancel and no second notice.
+        ledger.rearm()
+      } else {
+        value.saved = false
+        value.limitUsd = taskLimit()
+      }
+      value.enabled = isActiveLimit(value.limitUsd)
+
+      const spent = await checkBudget().then((verdict) => verdict.spentUsd).catch(() => null)
+      if (typeof spent === 'number') {
+        value.spentUsd = round6(spent)
+        if (value.enabled) value.remainingUsd = round6(Math.max(0, value.limitUsd - spent))
+      }
+
+      const lines = []
+      if (value.saved) lines.push(`Лимит на задачу сохранён: ${money(value.limitUsd)}.`)
+      if (value.enabled) {
+        lines.push(`Лимит на задачу: ${money(value.limitUsd)}.`)
+        if (typeof value.spentUsd === 'number') {
+          lines.push(`Расход текущей задачи: ${money(value.spentUsd)}.`)
+          lines.push(`Осталось: ${money(value.remainingUsd)}.`)
+          if (value.remainingUsd <= 0) lines.push('Лимит исчерпан: тормоз уже сработал на этой задаче.')
+        } else {
+          lines.push('Расход текущей задачи неизвестен (нет ключа, сети или задачи ещё не было).')
+        }
+      } else {
+        lines.push(`Лимит на задачу: ${money(value.limitUsd)} — тормоз выключен.`)
+      }
+      value.text = lines.join('\n')
+      return value
+    },
+  })
+
+  // A genuine user prompt opens a task. Synthetic `inject()` context and
+  // `followup()` notices also arrive as user-role messages, so the source kind
+  // tells them apart; `agent/pre-step` carries the claimed batch.
+  ctx.on('agent/pre-step', async (payload, next) => {
+    try {
+      if (startsNewTask(payload?.messages)) {
+        await startTask(taskLabelOf(payload?.messages))
+      } else if (ledger.current === undefined) {
+        // A session resumed mid-turn has no observed prompt: open one lazily.
+        await startTask('')
+      }
+    } catch (error) {
+      warn('budget-task-start', error)
+    }
+    let verdict
+    try {
+      verdict = await checkBudget()
+    } catch (error) {
+      warn('budget-check', error)
+      return next()
+    }
+    if (!verdict.over) return next()
+    if (verdict.shouldStopNow) tripBrake(payload?.agent, verdict)
+    // Rejecting opens no step, so no model request is made for it.
+    return { kind: 'reject' }
+  })
+
+  // The tool-side twin of the gate above: once the cap is spent, no tool call
+  // runs either, even one already dispatched in the same step.
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    try {
+      const verdict = await checkBudget()
+      const access = decideToolAccess({
+        toolName: exec?.name,
+        over: verdict.over,
+        spentUsd: verdict.spentUsd,
+        limitUsd: verdict.limitUsd,
+      })
+      if (access.allow) return next()
+      if (verdict.shouldStopNow) tripBrake(exec?.agent, verdict)
+      return {
+        kind: 'deny',
+        reason: access.denyReason,
+        info: { name: 'CloseRouterBudgetError', code: 'TASK_BUDGET_EXCEEDED' },
+      }
+    } catch (error) {
+      warn('budget-check', error)
+      return next()
+    }
   })
 
   // Registered first and in its own listener so it never reaches into the
