@@ -1792,6 +1792,27 @@ await run('target: a look-alike title in another workspace is never picked', () 
     'Проблемы DSH', { workspace: WS }) === null, 'a longer title is not a match')
 })
 
+await run('target: DSH own title generation still matches the wanted session', () => {
+  // Live defect: the user asked for «Проблемы DSH», but DSH titled the session
+  // itself as «Проблемы с DSH». Strict equality missed it and every notice fell
+  // back to the root session. Service words must not decide the match.
+  const ws = WS
+  assert(findTargetSession([sessionRecord('sess-live', ws, 'Проблемы с DSH')],
+    'Проблемы DSH', { workspace: ws }) === 'sess-live', 'service word «с» is ignored')
+  assert(findTargetSession([sessionRecord('sess-live', ws, 'Проблемы DSH')],
+    'Проблемы с DSH', { workspace: ws }) === 'sess-live', 'and the other way round')
+  assert(findTargetSession([sessionRecord('sess-live', ws, '  проблемы   С dsh ')],
+    'Проблемы DSH', { workspace: ws }) === 'sess-live', 'case and spacing too')
+  // A title that carries EXTRA significant words is still a different session.
+  assert(findTargetSession([sessionRecord('sess-live', ws, 'Доклады в сессию Проблемы DSH')],
+    'Проблемы DSH', { workspace: ws }) === null, 'extra significant words -> no match')
+  assert(findTargetSession([sessionRecord('sess-live', ws, 'Загрузка улучшений DSH в GitHub')],
+    'Проблемы DSH', { workspace: ws }) === null, 'unrelated title -> no match')
+  // Dropping a significant word must not match either.
+  assert(findTargetSession([sessionRecord('sess-live', ws, 'Проблемы')],
+    'Проблемы DSH', { workspace: ws }) === null, 'missing token -> no match')
+})
+
 await run('target: several matches -> the freshest one', () => {
   const sessions = [
     sessionRecord('sess-old', WS, 'Проблемы DSH', 1000),

@@ -33,6 +33,54 @@ function collapse(text) {
 }
 
 /**
+ * Filler words ignored when comparing titles.
+ *
+ * DSH names a session itself from the first prompt, so the stored title rarely
+ * matches the wanted one word for word: the user asks for «Проблемы DSH» while
+ * the session is titled «Проблемы с DSH». Dropping short service words lets the
+ * significant tokens decide, while "Проблемы DSH" still never matches a title
+ * like «Доклады в сессию Проблемы DSH» (that one carries an extra token).
+ */
+const STOP_WORDS = new Set([
+  'с', 'со', 'и', 'в', 'во', 'на', 'по', 'для', 'о', 'об', 'от', 'до', 'из', 'к', 'ко', 'у', 'за', 'над', 'под', 'при',
+  'the', 'of', 'for', 'to', 'in', 'on', 'and', 'a', 'an',
+])
+
+/** Significant tokens of a title: punctuation dropped, filler words removed. */
+export function titleTokens(text) {
+  return collapse(text)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .split(/\s+/u)
+    .filter((token) => token !== '' && !STOP_WORDS.has(token))
+}
+
+/**
+ * Whether an actual session title answers a wanted one.
+ *
+ * Two tiers: an exact normalized match, or the same significant tokens on both
+ * sides. The second tier is what survives DSH's own title generation; a title
+ * with extra significant words ("Доклады в сессию Проблемы DSH") still does not
+ * match, because «доклады», «сессию» survive the filter.
+ */
+export function titleMatches(actual, wanted) {
+  const left = normalizeTitle(actual)
+  const right = normalizeTitle(wanted)
+  if (right === '') return false
+  if (left === right) return true
+  const a = titleTokens(actual)
+  const b = titleTokens(wanted)
+  if (a.length === 0 || a.length !== b.length) return false
+  const rest = [...a]
+  for (const token of b) {
+    const at = rest.indexOf(token)
+    if (at === -1) return false
+    rest.splice(at, 1)
+  }
+  return rest.length === 0
+}
+
+/**
  * Normalize a session title for comparison: trim, collapse inner whitespace,
  * lower-case. «  проблемы   dsh  » and «Проблемы DSH» become the same string.
  */
@@ -125,7 +173,8 @@ export function findTargetSession(sessions, title, { workspace = null } = {}) {
     const record = entry && typeof entry === 'object' && entry.header && typeof entry.header === 'object' ? entry : null
     const id = idOf(record || entry)
     if (id === '') continue
-    if (normalizeTitle(titleTextOf(record || entry)) !== wanted) continue
+    if (normalizeTitle(titleTextOf(record || entry)) === '' && wanted !== '') continue
+    if (!titleMatches(titleTextOf(record || entry), title)) continue
     if (wantedWorkspace !== '' && normalizeWorkspace(workspaceOf(record || entry)) !== wantedWorkspace) continue
     matches.push({ id, entry, record, index: matches.length })
   }
