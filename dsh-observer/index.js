@@ -1108,6 +1108,10 @@ export function apply(ctx, config = {}) {
     output: outputSchema({
       key: { type: 'string' },
       status: { type: 'string' },
+      resolvedReason: {
+        type: 'string',
+        description: 'Reason stored in issues.json (empty string when the issue was resolved without one).',
+      },
     }),
     async execute(args, exec) {
       try {

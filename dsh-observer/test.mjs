@@ -2363,6 +2363,74 @@ await run('observer_resolve: reason lands in resolvedReason, absent reason keeps
   assert(plainStored.status === 'resolved' && plainStored.resolvedReason === undefined, 'resolvedReason absent')
 })
 
+/**
+ * DSH validates a tool result against the declared output schema with
+ * `additionalProperties: false`. A field the handler returns but the schema
+ * does not declare kills the whole call ("invalid output"), so the test
+ * checks every registered tool: same fields, same types, same required list.
+ */
+function schemaErrors(definition, value, where = 'value') {
+  const schema = definition && definition.output && definition.output.schema
+  if (!schema) return [`${where}: no declared output schema`]
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return [`${where}: not an object`]
+  const properties = schema.properties || {}
+  const errors = []
+  for (const key of Object.keys(value)) {
+    if (!Object.prototype.hasOwnProperty.call(properties, key)) {
+      errors.push(`${where}.${key} is not a declared property`)
+    }
+  }
+  for (const key of schema.required || []) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) errors.push(`${where}.${key} is required`)
+  }
+  for (const [key, rule] of Object.entries(properties)) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue
+    const actual = value[key]
+    const expected = rule && rule.type
+    if (!expected) continue
+    const ok = expected === 'integer'
+      ? Number.isInteger(actual)
+      : expected === 'null'
+        ? actual === null
+        : expected === 'array'
+          ? Array.isArray(actual)
+          : typeof actual === expected
+    if (!ok) errors.push(`${where}.${key} must be ${expected}, got ${actual === null ? 'null' : typeof actual}`)
+  }
+  return errors
+}
+
+await run('tool output schemas: every declared tool result matches its output schema', async () => {
+  const dir = tmpDir()
+  const local = mount(dir).tools
+  const results = []
+  const logged = await local.get('observer_log').execute(
+    { category: 'command_failed', summary: 'require is not defined in ES module scope', severity: 'medium' },
+    exec(dir),
+  )
+  results.push(['observer_log', logged])
+  results.push(['observer_report', await local.get('observer_report').execute({ days: 7, limit: 5 }, exec(dir))])
+  results.push([
+    'observer_resolve',
+    await local.get('observer_resolve').execute({ key: logged.key.slice(0, 12), reason: 'ESM: import вместо require' }, exec(dir)),
+  ])
+  const plain = await local.get('observer_log').execute(
+    { category: 'tool_error', summary: 'не хватает аргумента инструмента', severity: 'low' },
+    exec(dir),
+  )
+  results.push(['observer_resolve', await local.get('observer_resolve').execute({ key: plain.key.slice(0, 12) }, exec(dir))])
+  // Failure path: a missing key must also fit the same schema.
+  results.push(['observer_resolve', await local.get('observer_resolve').execute({ key: '' }, exec(dir))])
+  for (const [name, value] of results) {
+    const errors = schemaErrors(local.get(name), value)
+    assert(errors.length === 0, `${name}: ${errors.join('; ')}`)
+  }
+  // The resolve result really carries the declared reason field.
+  const resolved = results[2][1]
+  assert(resolved.resolvedReason === 'ESM: import вместо require', `resolvedReason: ${resolved.resolvedReason}`)
+  assert(results[3][1].resolvedReason === '', 'empty reason stays a declared string')
+})
+
 /* ---------------------------------------------------------------- teardown */
 
 for (const dir of tmpRoots) {
