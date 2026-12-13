@@ -30,7 +30,16 @@ import {
   normalizeForDedupe,
   recordEvent,
 } from './store.js'
-import { reportPaths, loadRecommendations } from './report.js'
+import {
+  RESOLVE_AFTER_HOURS,
+  RESOLVE_AFTER_SESSIONS,
+  humanInterval,
+  loadRecommendations,
+  mergeRecommendations,
+  renderReport,
+  reportPaths,
+  writeSessionReport,
+} from './report.js'
 
 const stats = { pass: 0, fail: 0 }
 
@@ -750,15 +759,34 @@ await run('observer_report: uses the session cwd, never says "workspace unknown"
 /* ----------------------------------------- end-of-session report (part 2) */
 
 /** Run one whole session: create it, record events, then let it flush. */
-async function runSession(local, { id, cwd, events: list = [] }) {
+async function runSession(local, { id, cwd, events: list = [], ts = null, quiet = false }) {
   local.events.get('session/created')[0](fakeSession(id, cwd))
   const result = local.events.get('tools/result')[0]
   const agent = fakeAgent(id, cwd)
   for (const [toolName, text] of list) {
     await result(fakeExec(toolName, agent), { isError: true, text })
   }
+  // Journal events carry their own timestamp; a test that needs a realistic
+  // timeline rewrites them before the flush reads the aggregate. A `quiet`
+  // session has nothing new in the aggregate and only advances the report.
+  if (ts !== null && !quiet) {
+    const dir = path.join(cwd, 'dsh-observations')
+    const aggregate = loadIssues(dir)
+    // Only the issues THIS session touched get its timestamp; the others stay
+    // as they were, exactly like a real quiet session.
+    const touched = new Set(aggregate.issues
+      .filter((issue) => Array.isArray(issue.sessions) && issue.sessions.includes(id))
+      .map((issue) => issue.key))
+    for (const issue of aggregate.issues) {
+      if (!touched.has(issue.key)) continue
+      issue.firstSeen = issue.firstSeen && ts < issue.firstSeen ? ts : issue.firstSeen
+      issue.lastSeen = ts
+    }
+    fs.writeFileSync(journalPaths(dir).issues, `${JSON.stringify(aggregate, null, 2)}\n`, 'utf8')
+  }
   await settle()
-  await local.events.get('session/flush')[0](fakeSession(id, cwd))
+  if (ts === null) await local.events.get('session/flush')[0](fakeSession(id, cwd))
+  else writeSessionReport(path.join(cwd, 'dsh-observations'), { sessionId: id, cwd, now: ts })
 }
 
 /** Report text for a session workspace (the journal lives in <cwd>/dsh-observations). */
@@ -804,7 +832,7 @@ await run('report: second session does NOT announce the problem again, text stay
   assert(text.includes('## Все выданные рекомендации'), 'durable reference section')
   assert(text.includes('Рекомендация: Писать только в рабочую область сессии'), 'text kept in the reference')
   assert(text.includes('## Открыто давно (без повторов)'), 'compact section')
-  assert(/- \[high\] sandbox_denied — открыто 2 сессии, 2 раз, впервые \d{4}-\d{2}-\d{2}/.test(text), text)
+  assert(/- \[high\] sandbox_denied · pwsh · «.+» — открыто 2 сессии, 2 раз, впервые \d{4}-\d{2}-\d{2}/.test(text), text)
   assert(text.includes('Новых проблем нет'), 'nothing new in session B')
 })
 
@@ -819,26 +847,31 @@ await run('report: third session with a NEW category -> new full block, old ones
   assert(text.includes('### budget — high'), 'new category gets a full block')
   assert(text.includes('Рекомендация: '), 'recommendation printed for the new one')
   assert(!text.includes('### sandbox_denied'), 'old category is not a full block any more')
-  assert(/- \[high\] sandbox_denied — открыто 3 сессии, 3 раз/.test(text), 'old category is a compact counter line')
+  assert(/- \[high\] sandbox_denied · pwsh · «.+» — открыто 3 сессии, 3 раз/.test(text), 'old category is a compact counter line')
   // One text in the full block, one in the durable reference — per problem.
   assert((text.match(/^Рекомендация: /gm) || []).length === 1, 'exactly one full-block recommendation text')
   assert((text.match(/^   Рекомендация: /gm) || []).length === 2, 'both texts in the durable reference')
 })
 
-await run('report: a problem absent for 3 sessions becomes resolved ("похоже исправлено")', async () => {
+await run('report: a problem absent for 3 sessions AND 25 hours becomes resolved ("похоже исправлено")', async () => {
   const dir = tmpDir()
   const local = mountWithService(undefined, null)
   await runSession(local, {
     id: 'sess-a',
     cwd: dir,
+    ts: '2026-01-01T00:00:00.000Z',
     events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']],
   })
-  for (const id of ['sess-b', 'sess-c', 'sess-d']) {
-    await runSession(local, { id, cwd: dir, events: [['pwsh', 'CommandNotFoundException']] })
+  for (const [id, ts] of [['sess-b', '2026-01-02T00:00:00.000Z'], ['sess-c', '2026-01-02T00:30:00.000Z'], ['sess-d', '2026-01-02T01:00:00.000Z']]) {
+    await runSession(local, { id, cwd: dir, ts, events: [['pwsh', 'CommandNotFoundException']] })
   }
+  // Quiet sessions are counted as "ended after lastSeen"; the session being
+  // flushed does not count itself, so the third one is registered here.
+  await runSession(local, { id: 'sess-e', cwd: dir, ts: '2026-01-02T02:00:00.000Z', events: [['pwsh', 'CommandNotFoundException']] })
   const text = readReport(dir)
   assert(text.includes('## Похоже исправлено'), 'resolved section')
-  assert(/- \[high\] sandbox_denied — похоже исправлено/.test(text), text)
+  assert(/- \[high\] sandbox_denied · pwsh · «.+» — похоже исправлено/.test(text), text)
+  assert(/похоже исправлено: не встречалось 3 сессии и \d+ (день|дня|дней|час|часа|часов|минут)/.test(text), `human interval in the line:\n${text}`)
   const registry = loadRecommendations(path.join(dir, 'dsh-observations'))
   const item = Object.values(registry.items).find((entry) => entry.category === 'sandbox_denied')
   assert(item && item.status === 'resolved', `status resolved, got ${item && item.status}`)
@@ -936,10 +969,10 @@ await run('report: recommendation text survives the second session (durable refe
   const second = readReport(dir)
   const reference = section(second, 'Все выданные рекомендации')
   assert(reference.includes(text), `text still present after session B:\n${second}`)
-  assert(/1\. \[high\] sandbox_denied — open, 2 раз/.test(reference), `reference counters:\n${reference}`)
+  assert(/1\. \[high\] sandbox_denied · pwsh · «.+» — open, 2 раз/.test(reference), `reference counters:\n${reference}`)
   // "Открыто давно" carries the counter only, no recommendation text.
   const stale = section(second, 'Открыто давно (без повторов)')
-  assert(/- \[high\] sandbox_denied — открыто 2 сессии/.test(stale), `counter line:\n${stale}`)
+  assert(/- \[high\] sandbox_denied · pwsh · «.+» — открыто 2 сессии/.test(stale), `counter line:\n${stale}`)
   assert(!stale.includes('Рекомендация:'), `no text in the counter section:\n${stale}`)
   assert(!stale.includes('### '), 'no full block in the counter section')
 })
@@ -983,10 +1016,16 @@ await run('report: `recommendation` is persisted once and never changes', async 
 await run('report: a resolved problem keeps its text in the reference with status resolved', async () => {
   const dir = tmpDir()
   const local = mountWithService(undefined, null)
-  await runSession(local, { id: 'sess-a', cwd: dir, events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']] })
-  for (const id of ['sess-b', 'sess-c', 'sess-d']) {
-    await runSession(local, { id, cwd: dir, events: [['pwsh', 'CommandNotFoundException']] })
+  await runSession(local, {
+    id: 'sess-a',
+    cwd: dir,
+    ts: '2026-01-01T00:00:00.000Z',
+    events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']],
+  })
+  for (const [id, ts] of [['sess-b', '2026-01-02T00:00:00.000Z'], ['sess-c', '2026-01-02T00:30:00.000Z'], ['sess-d', '2026-01-02T01:00:00.000Z']]) {
+    await runSession(local, { id, cwd: dir, ts, events: [['pwsh', 'CommandNotFoundException']] })
   }
+  await runSession(local, { id: 'sess-e', cwd: dir, ts: '2026-01-02T02:00:00.000Z', events: [['pwsh', 'CommandNotFoundException']] })
   const text = readReport(dir)
   const reference = section(text, 'Все выданные рекомендации')
   const line = reference.split('\n').find((entry) => entry.includes('sandbox_denied'))
@@ -1006,6 +1045,126 @@ await run('report: a re-render with no changes leaves the file and its mtime alo
   await local.events.get('session/flush')[0](fakeSession('sess-a', dir))
   assert(fs.statSync(reportPath).mtimeMs === mtimeBefore, 'mtime unchanged')
   assert(fs.readFileSync(reportPath, 'utf8') === before, 'content unchanged')
+})
+
+/* --------------------------- resolution needs sessions AND real time (И) */
+
+const DENIAL = ['pwsh', '[sandbox: file access denied under workspace-write mode]']
+const MISSING = ['pwsh', 'CommandNotFoundException']
+
+await run('report: 3 quiet sessions in 10 minutes do NOT resolve the problem', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, { id: 'sess-a', cwd: dir, ts: '2026-01-01T00:00:00.000Z', events: [DENIAL] })
+  for (const [id, ts] of [['sess-b', '2026-01-01T00:03:00.000Z'], ['sess-c', '2026-01-01T00:06:00.000Z'], ['sess-d', '2026-01-01T00:10:00.000Z']]) {
+    await runSession(local, { id, cwd: dir, ts, events: [MISSING] })
+  }
+  const text = readReport(dir)
+  assert(!section(text, 'Похоже исправлено').includes('sandbox_denied'), `not in the resolved section:\n${text}`)
+  assert(section(text, 'Открыто давно (без повторов)').includes('sandbox_denied'), `still listed as open:\n${text}`)
+  const registry = loadRecommendations(path.join(dir, 'dsh-observations'))
+  const item = Object.values(registry.items).find((entry) => entry.category === 'sandbox_denied')
+  assert(item && item.status === 'open', `status stays open, got ${item && item.status}`)
+  assert(!item.resolvedAt, 'no resolvedAt')
+})
+
+await run('report: a resolved problem that appears again returns to open', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, { id: 'sess-a', cwd: dir, ts: '2026-01-01T00:00:00.000Z', events: [DENIAL] })
+  // Quiet run: the denied problem is absent while the command_missing one
+  // keeps appearing in each of the three following sessions.
+  for (const [id, ts] of [['sess-b', '2026-01-02T00:00:00.000Z'], ['sess-c', '2026-01-02T00:30:00.000Z'], ['sess-d', '2026-01-02T01:00:00.000Z']]) {
+    await runSession(local, { id, cwd: dir, ts, events: [MISSING] })
+  }
+  let registry = loadRecommendations(path.join(dir, 'dsh-observations'))
+  const key = Object.keys(registry.items).find((entry) => registry.items[entry].category === 'sandbox_denied')
+  // Three quiet sessions AND more than a day have passed, so the denied
+  // problem counts as resolved on this very flush.
+  assert(registry.items[key].status === 'resolved', `resolved after 3 quiet sessions, got ${registry.items[key].status}`)
+  await runSession(local, { id: 'sess-e', cwd: dir, ts: '2026-01-02T01:30:00.000Z', events: [DENIAL] })
+  registry = loadRecommendations(path.join(dir, 'dsh-observations'))
+  assert(registry.items[key].status === 'open', `back to open, got ${registry.items[key].status}`)
+  assert(!registry.items[key].resolvedAt, 'resolvedAt cleared')
+  const text = readReport(dir)
+  assert(!section(text, 'Похоже исправлено').includes('sandbox_denied'), `not stuck in the resolved section:\n${text}`)
+  assert(/1\. \[high\] sandbox_denied .* — open,/.test(section(text, 'Все выданные рекомендации')), 'reference says open')
+})
+
+await run('report: two problems of one category render as two distinguishable lines', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  const first = ['run_script', 'exit code: 1 --- stderr --- ValueError: first failure text']
+  const second = ['run_script', 'exit code: 1 --- stderr --- KeyError: second, entirely different failure']
+  await runSession(local, { id: 'sess-a', cwd: dir, events: [first, second] })
+  await runSession(local, { id: 'sess-b', cwd: dir, events: [first, second] })
+  const text = readReport(dir)
+  const stale = section(text, 'Открыто давно (без повторов)')
+    .split('\n')
+    .filter((line) => line.includes('command_failed'))
+  assert(stale.length === 2, `two compact lines:\n${stale.join('\n')}`)
+  assert(stale[0] !== stale[1], 'the two lines differ')
+  assert(stale[0].includes('run_script') && stale[0].includes('first failure'), stale[0])
+  assert(stale[1].includes('run_script') && stale[1].includes('second'), stale[1])
+  const reference = section(text, 'Все выданные рекомендации')
+    .split('\n')
+    .filter((line) => /^\d+\. \[/.test(line) && line.includes('command_failed'))
+  assert(reference.length === 2, `two reference lines:\n${reference.join('\n')}`)
+  assert(reference[0] !== reference[1], 'the two reference lines differ')
+})
+
+await run('report: an unknown or broken lastSeen blocks the resolution', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, { id: 'sess-a', cwd: dir, ts: '2026-01-01T00:00:00.000Z', events: [DENIAL] })
+  for (const [id, ts] of [['sess-b', '2026-01-02T00:00:00.000Z'], ['sess-c', '2026-01-02T00:30:00.000Z'], ['sess-d', '2026-01-02T01:00:00.000Z']]) {
+    await runSession(local, { id, cwd: dir, ts, events: [MISSING] })
+  }
+  const journalDir = path.join(dir, 'dsh-observations')
+  const registry = loadRecommendations(journalDir)
+  const key = Object.keys(registry.items).find((entry) => registry.items[entry].category === 'sandbox_denied')
+  for (const broken of [undefined, 'not-a-date', '', 42]) {
+    const copy = JSON.parse(JSON.stringify(registry))
+    copy.items[key].status = 'open'
+    delete copy.items[key].resolvedAt
+    delete copy.items[key].resolvedAfter
+    copy.items[key].lastSeen = broken
+    const merged = mergeRecommendations({ registry: copy, issues: [], sessionId: 'sess-z', now: '2026-01-03T01:00:00.000Z' })
+    assert(merged.registry.items[key].status === 'open', `lastSeen=${JSON.stringify(broken)} must stay open`)
+  }
+})
+
+await run('report: humanInterval says "2 дня", "5 часов", "40 минут"', () => {
+  assert(humanInterval(2 * 86400000) === '2 дня', humanInterval(2 * 86400000))
+  assert(humanInterval(5 * 3600000) === '5 часов', humanInterval(5 * 3600000))
+  assert(humanInterval(40 * 60000) === '40 минут', humanInterval(40 * 60000))
+  assert(humanInterval(1 * 86400000) === '1 день', humanInterval(86400000))
+  assert(humanInterval(11 * 3600000) === '11 часов', humanInterval(11 * 3600000))
+  assert(humanInterval(21 * 3600000) === '21 час', humanInterval(21 * 3600000))
+  assert(RESOLVE_AFTER_HOURS === 24 && RESOLVE_AFTER_SESSIONS === 3, 'constants')
+})
+
+await run('report: real dump with one open and one resolved problem', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  const denial = ['pwsh', '[sandbox: file access denied under workspace-write mode]']
+  const missing = ['pwsh', 'CommandNotFoundException']
+  const failed = ['run_script', 'exit code: 1 --- stderr --- Traceback (most recent call last):\nValueError: script died']
+  await runSession(local, { id: 'sess-a', cwd: dir, ts: '2026-01-01T00:00:00.000Z', events: [denial, missing] })
+  await runSession(local, { id: 'sess-b', cwd: dir, ts: '2026-01-02T00:00:00.000Z', events: [failed] })
+  for (const [id, ts] of [['sess-c', '2026-01-02T00:30:00.000Z'], ['sess-d', '2026-01-02T01:00:00.000Z']]) {
+    await runSession(local, { id, cwd: dir, ts, events: [failed] })
+  }
+  const text = readReport(dir)
+  const registry = loadRecommendations(path.join(dir, 'dsh-observations'))
+  const statuses = Object.values(registry.items).map((item) => `${item.category}:${item.status}`).sort()
+  assert(statuses.includes('sandbox_denied:resolved'), `one resolved, got ${statuses.join(',')}`)
+  assert(statuses.includes('command_failed:open'), `one open, got ${statuses.join(',')}`)
+  assert(section(text, 'Похоже исправлено').includes('похоже исправлено: не встречалось 3 сессии и 1 день'), text)
+  assert(section(text, 'Открыто давно (без повторов)').includes('command_failed'), text)
+  console.log('\n----- REPORT.md dump (real file from the test) -----')
+  console.log(text)
+  console.log('----- end of dump -----\n')
 })
 
 /* ---------------------------------------------------------------- teardown */

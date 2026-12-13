@@ -7,8 +7,11 @@
  * on the session that first sees the problem, and never again as "new". The
  * text itself is persisted per item (`recommendation`) and re-rendered forever
  * in the durable reference section, so it can never be lost by a rewrite. A
- * problem that stops appearing for RESOLVE_AFTER_SESSIONS completed sessions is
- * marked `resolved` and listed as "похоже исправлено".
+ * problem that stops appearing is marked `resolved` only when BOTH hold: it was
+ * absent for RESOLVE_AFTER_SESSIONS completed sessions AND at least
+ * RESOLVE_AFTER_HOURS of real time passed since it was last seen. Sub-agents
+ * spawn their own sessions, so three sessions can pass in seconds; the time
+ * gate is what keeps "похоже исправлено" from being claimed too early.
  */
 
 import { loadIssues } from './store.js'
@@ -28,6 +31,8 @@ const RECOMMENDATIONS_TMP = 'recommendations.json.tmp'
 const REPORT_FILE = 'REPORT.md'
 /** Sessions without a trace of an open problem before it counts as resolved. */
 export const RESOLVE_AFTER_SESSIONS = 3
+/** Real hours since `lastSeen` before a quiet problem counts as resolved. */
+export const RESOLVE_AFTER_HOURS = 24
 /** Sessions listed at the bottom of the report. */
 export const RECENT_SESSIONS = 5
 /** Recommendation key when the category has no table entry. */
@@ -130,6 +135,38 @@ function day(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : '—'
 }
 
+/** Milliseconds of a timestamp, or null when it is missing or unparsable. */
+function timestamp(value) {
+  if (typeof value !== 'string' || value.trim() === '') return null
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : null
+}
+
+/** Russian plural form for a count: 1 день, 2 дня, 5 дней. */
+function plural(count, one, few, many) {
+  const n = Math.abs(Math.trunc(count))
+  const tail10 = n % 10
+  const tail100 = n % 100
+  if (tail10 === 1 && tail100 !== 11) return one
+  if (tail10 >= 2 && tail10 <= 4 && (tail100 < 12 || tail100 > 14)) return few
+  return many
+}
+
+/**
+ * Human-readable interval in Russian: "2 дня", "5 часов", "40 минут".
+ * Returns '—' when the interval is not a finite number of milliseconds.
+ */
+export function humanInterval(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—'
+  const minutes = Math.floor(ms / 60000)
+  if (minutes < 1) return 'меньше минуты'
+  if (minutes < 60) return `${minutes} ${plural(minutes, 'минута', 'минуты', 'минут')}`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return `${hours} ${plural(hours, 'час', 'часа', 'часов')}`
+  const days = Math.floor(hours / 24)
+  return `${days} ${plural(days, 'день', 'дня', 'дней')}`
+}
+
 function unique(list) {
   const out = []
   for (const value of list) if (value && !out.includes(value)) out.push(value)
@@ -152,6 +189,34 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
   // Items recorded before this call: a repeated run for the SAME session must
   // rebuild `fresh` the same way, so the report is reproducible (idempotency).
   const knownBefore = new Set(Object.keys(data.items))
+
+  // A rewritten aggregate may keep a row that a newer flush already rolled
+  // back; the timestamp proves the regression, so the sighting is not lost.
+  let rewound = false
+  const fileKeys = new Set(issues.filter((issue) => issue && typeof issue === 'object').map((issue) => recommendationKey(issue)))
+  const issueByKey = new Map()
+  for (const issue of issues) {
+    if (!issue || typeof issue !== 'object') continue
+    const known = issueByKey.get(recommendationKey(issue))
+    const knownMs = known ? timestamp(known.lastSeen) : null
+    if (known === undefined || knownMs === null || (timestamp(issue.lastSeen) || 0) > knownMs) issueByKey.set(recommendationKey(issue), issue)
+  }
+  for (const [key, item] of Object.entries(data.items)) {
+    if (!item || typeof item !== 'object' || fileKeys.has(key)) continue
+    const current = issueByKey.get(key)
+    if (!current) continue
+    const seenMs = timestamp(current.lastSeen)
+    if (seenMs === null || seenMs <= (timestamp(item.lastSeen) || -Infinity)) continue
+    item.lastSeen = current.lastSeen
+    item.occurrences = Math.max(Number(item.occurrences) || 0, Number(current.count) || 0)
+    item.sessions = unique([...(Array.isArray(item.sessions) ? item.sessions : []), ...stringList(current.sessions)])
+    if (item.status === 'resolved') {
+      item.status = 'open'
+      delete item.resolvedAt
+      delete item.resolvedAfter
+    }
+    rewound = true
+  }
 
   for (const issue of issues) {
     if (!issue || typeof issue !== 'object') continue
@@ -190,7 +255,10 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
     item.category = item.category || category
     item.severity = item.severity || issue.severity || 'low'
     item.firstSeen = item.firstSeen || issue.firstSeen || now
+    // The aggregate is authoritative for the last sighting: a rewrite can only
+    // lag behind, never run ahead of the journal.
     item.lastSeen = issue.lastSeen || item.lastSeen || now
+    if (timestamp(item.lastSeen) === null) item.lastSeen = issue.lastSeen || now
     // Text and provenance are filled once and then left alone; only a registry
     // written by an older version (no field at all) is completed here.
     if (typeof item.recommendation !== 'string' || item.recommendation === '') item.recommendation = recommendationFor(item.category)
@@ -200,9 +268,15 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
     item.occurrences = Math.max(Number(item.occurrences) || 0, Number(issue.count) || 0)
     item.sessions = unique([...(Array.isArray(item.sessions) ? item.sessions : []), ...sessions])
     if (!Array.isArray(item.reportedIn)) item.reportedIn = []
+    // A problem that shows up again is open again, whatever it was before.
+    const wasResolved = item.status === 'resolved'
     item.status = 'open'
+    if (wasResolved) {
+      delete item.resolvedAt
+      delete item.resolvedAfter
+    }
 
-    if (announcedNow) {
+    if (announcedNow && !wasResolved) {
       if (sessionId && !item.reportedIn.includes(sessionId)) item.reportedIn.push(sessionId)
       fresh.push({ key, ...item })
     } else {
@@ -211,28 +285,59 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
   }
 
   // Problems that disappeared: open, but absent from the recent completed
-  // sessions. `completedSessions` is newest last.
+  // sessions. `completedSessions` is newest last. Both conditions are required:
+  // sub-agents open their own sessions, so three sessions alone can pass in
+  // seconds and must never be read as "fixed".
   const completed = Array.isArray(data.completedSessions) ? data.completedSessions : []
-  const recentIds = completed.slice(-RESOLVE_AFTER_SESSIONS).map((entry) => entry && entry.id).filter(Boolean)
-  const seenRecently = new Set()
-  for (const entry of completed.slice(-RESOLVE_AFTER_SESSIONS)) {
-    if (!entry) continue
-    for (const key of Array.isArray(entry.keys) ? entry.keys : []) seenRecently.add(key)
-  }
-  if (recentIds.length >= RESOLVE_AFTER_SESSIONS) {
+  // The session flushing right now has finished too, so it belongs in the
+  // count: leaving it out made the report lag reality by one session.
+  const finished = sessionId && !completed.some((entry) => entry && entry.id === sessionId)
+    ? [...completed, { id: sessionId, at: now }]
+    : completed
+  // Quiet run: count the finished sessions that ENDED AFTER the problem was
+  // last seen. A fixed window over the newest sessions would also count the
+  // session that first reported the problem as "quiet", so the threshold would
+  // shift by one and depend on flush order.
+  const nowMs = timestamp(now)
+  if (nowMs !== null) {
+    // Quiet window: RESOLVE_AFTER_SESSIONS completed sessions AND
+    // RESOLVE_AFTER_HOURS of real time, measured from the last sighting.
+    const quietWindowStart = nowMs - RESOLVE_AFTER_HOURS * 3600000
     for (const key of order) {
       const item = data.items[key]
-      if (!item || item.status !== 'open' || seenRecently.has(key)) continue
+      if (!item || item.status !== 'open') continue
+      const lastMs = timestamp(item.lastSeen)
+      // An unknown last sighting proves nothing: stay open rather than lie.
+      if (lastMs === null) continue
+      // A session that actually saw the problem never counts as quiet. The
+      // session that first reported it records its completion a moment AFTER
+      // the failure timestamp, so without this exclusion it would count itself
+      // as quiet and the threshold would fire one session too early.
+      const seenIn = new Set([
+        ...(Array.isArray(item.sessions) ? item.sessions : []),
+        ...(Array.isArray(item.reportedIn) ? item.reportedIn : []),
+      ])
+      if (item.firstSeenSession != null) seenIn.add(item.firstSeenSession)
+      const quietSessions = finished.filter((entry) => {
+        if (!entry) return false
+        if (entry.id && seenIn.has(entry.id)) return false
+        const atMs = timestamp(entry.at)
+        return atMs !== null && atMs > lastMs
+      }).length
+      if (quietSessions < RESOLVE_AFTER_SESSIONS) continue
+      if (lastMs > quietWindowStart) continue
+      const quietMs = nowMs - lastMs
       item.status = 'resolved'
       item.resolvedAt = now
+      item.resolvedAfter = humanInterval(quietMs)
       resolvedNow.push({ key, ...item })
     }
   }
 
   if (sessionId) {
     data.completedSessions = completed.slice(-(RECENT_SESSIONS * 2))
+    const entry = { id: sessionId, at: now, fresh: fresh.length, keys: fresh.map((item) => item.key) }
     const known = data.completedSessions.findIndex((entry) => entry && entry.id === sessionId)
-    const entry = { id: sessionId, at: now, fresh: fresh.length }
     if (known === -1) data.completedSessions.push(entry)
     else data.completedSessions[known] = entry
   }
@@ -258,6 +363,26 @@ function freshBlock(item) {
   return lines.join('\n')
 }
 
+/** Short excerpt shown in compact lines (characters). */
+export const LABEL_EXCERPT = 60
+
+/**
+ * Short distinguishing mark of one item: tool name plus the head of its
+ * excerpt. Two problems of the same category have different keys but looked
+ * identical in the compact lists, which made the report unreadable.
+ */
+export function itemLabel(item) {
+  const parts = []
+  const tools = stringList(item && item.tools)
+  if (tools.length > 0) parts.push(tools.join(', '))
+  const excerpt = oneLine(item && item.excerpt).replace(/[«»]/g, '')
+  if (excerpt !== '') {
+    const head = excerpt.slice(0, LABEL_EXCERPT)
+    parts.push(`«${head}${excerpt.length > LABEL_EXCERPT ? '…' : ''}»`)
+  }
+  return parts.join(' · ')
+}
+
 /**
  * Durable reference block (2-3 lines) for one registry item: number, severity,
  * category, status, counters and the recommendation text. Rebuilt from the
@@ -268,18 +393,31 @@ export function referenceBlock(item, index) {
   const status = item.status === 'resolved' ? 'resolved' : 'open'
   const tools = stringList(item.tools)
   const where = tools.length > 0 ? ` · инструмент: ${tools.join(', ')}` : ''
+  const label = itemLabel(item)
+  const mark = label !== '' ? ` · ${label}` : ''
   const session = typeof item.firstSeenSession === 'string' && item.firstSeenSession !== '' ? item.firstSeenSession : '—'
   return [
-    `${number}. [${item.severity || 'low'}] ${item.category} — ${status}, ${Number(item.occurrences) || 0} раз(а) в ${stringList(item.sessions).length} сессии(ях), впервые ${day(item.firstSeen)} (сессия ${session})${where}`,
+    `${number}. [${item.severity || 'low'}] ${item.category}${mark} — ${status}, ${Number(item.occurrences) || 0} раз(а) в ${stringList(item.sessions).length} сессии(ях), впервые ${day(item.firstSeen)} (сессия ${session})${where}`,
     `   Рекомендация: ${itemRecommendation(item)}`,
   ].join('\n')
 }
 
 /** Compact counter line for a problem already reported earlier. */
-export function compactLine(item, { resolved = false } = {}) {
-  const head = `- [${item.severity || 'low'}] ${item.category} — `
+export function compactLine(item, { resolved = false, now = null } = {}) {
+  const label = itemLabel(item)
+  const head = `- [${item.severity || 'low'}] ${item.category}${label !== '' ? ` · ${label}` : ''} — `
   if (resolved) {
-    return `${head}похоже исправлено: не встречалось ${RESOLVE_AFTER_SESSIONS} сессии подряд (было ${item.occurrences} раз, последний раз ${day(item.lastSeen)})`
+    // The interval is part of the claim: "3 sessions" alone says nothing about
+    // real time, and that is exactly what made the old wording misleading.
+    let quiet = typeof item.resolvedAfter === 'string' && item.resolvedAfter !== '' ? item.resolvedAfter : null
+    if (quiet === null) {
+      const lastMs = timestamp(item.lastSeen)
+      const resolvedMs = timestamp(item.resolvedAt)
+      if (lastMs !== null && resolvedMs !== null) quiet = humanInterval(resolvedMs - lastMs)
+      else if (lastMs !== null && timestamp(now) !== null) quiet = humanInterval(timestamp(now) - lastMs)
+    }
+    const span = quiet !== null ? `${RESOLVE_AFTER_SESSIONS} сессии и ${quiet}` : `${RESOLVE_AFTER_SESSIONS} сессии`
+    return `${head}похоже исправлено: не встречалось ${span} (было ${item.occurrences} раз, последний раз ${day(item.lastSeen)})`
   }
   return `${head}открыто ${item.sessions.length} сессии, ${item.occurrences} раз, впервые ${day(item.firstSeen)}, последний раз ${day(item.lastSeen)}`
 }
@@ -336,7 +474,7 @@ export function renderReport({ sessionId = null, cwd = null, merged, now = new D
   lines.push('## Открыто давно (без повторов)')
   lines.push('')
   if (merged.ongoing.length === 0) lines.push('Пусто.')
-  else for (const item of merged.ongoing) lines.push(compactLine(item))
+  else for (const item of merged.ongoing) lines.push(compactLine(item, { now }))
   lines.push('')
 
   lines.push('## Похоже исправлено')
@@ -345,7 +483,7 @@ export function renderReport({ sessionId = null, cwd = null, merged, now = new D
     ? merged.resolved
     : resolved.filter((item) => item.resolvedAt && day(item.resolvedAt) === day(now))
   if (recentlyResolved.length === 0) lines.push('Пусто.')
-  else for (const item of recentlyResolved) lines.push(compactLine(item, { resolved: true }))
+  else for (const item of recentlyResolved) lines.push(compactLine(item, { resolved: true, now }))
   lines.push('')
 
   lines.push('## Сводка')
