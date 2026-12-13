@@ -1,0 +1,62 @@
+[
+  {
+    "id": "run-script-esm-require",
+    "match": "require is not defined in ES module scope",
+    "tools": ["run_script"],
+    "category": "command_failed",
+    "symptom": "run_script падает с ReferenceError: require is not defined in ES module scope — код исполняется как ESM, а в нём использован require(...).",
+    "solution": "Не использовать require в run_script: код исполняется как ES-модуль, поэтому пиши import ... from '...' или динамический await import('...') (для встроенных модулей — await import('node:fs')).",
+    "confirmedAt": "2026-12-13",
+    "source": "session-30eb8545"
+  },
+  {
+    "id": "msys-signal-pipe-sandbox",
+    "match": "couldn't create signal pipe|create signal pipe, Win32 error 5",
+    "tools": [],
+    "category": "command_failed",
+    "symptom": "git push через pwsh обрывается на \"fatal error - couldn't create signal pipe, Win32 error 5\" (sh.exe/bash.exe из MSYS2), иногда рядом с \"could not read Username for 'https://github.com'\".",
+    "solution": "Это песочница блокирует именованные каналы, а не сеть и не учётные данные: credential-хелперы и повтор тех же аргументов не помогут. Один раз повтори операцию с расширением прав (sandbox_permissions: danger-full-access) — сеть в том же вызове работает (git ls-remote проходит).",
+    "confirmedAt": "2026-12-13",
+    "source": "session-30eb8545"
+  },
+  {
+    "id": "wait-agent-timed-out-is-normal",
+    "match": "timedOut\"?\\s*:\\s*true",
+    "tools": ["wait_agent"],
+    "category": "subagent_stall",
+    "symptom": "wait_agent возвращает {\"timedOut\":true} — это штатный ответ ожидания, а не залипание субагента.",
+    "solution": "Не считать {\"timedOut\":true} зависанием: это нормальный ответ опроса. Продолжай работу и забери результат через job_output; признак реального сбоя — isError или текст о том, что субагент не завершился.",
+    "confirmedAt": "2026-12-13",
+    "source": "dsh-observations/journal.jsonl"
+  },
+  {
+    "id": "wait-agent-timeout-over-limit",
+    "match": "превышает лимит \\d+ мс для wait_agent",
+    "tools": ["wait_agent"],
+    "category": "tool_error",
+    "symptom": "wait_agent отклоняет аргумент: запрошенное время ожидания больше лимита инструмента (300000 мс против 60000 мс).",
+    "solution": "Запрашивать у wait_agent timeout не больше его лимита (60000 мс) и повторять опрос вместо одного длинного ожидания.",
+    "confirmedAt": "2026-12-13",
+    "source": "dsh-observations/journal.jsonl"
+  },
+  {
+    "id": "write-blocked-outside-workspace",
+    "match": "WRITE BLOCKED|file access denied under|отказано в доступе по пути",
+    "tools": [],
+    "category": "sandbox_denied",
+    "symptom": "Запись отклонена песочницей: путь лежит вне рабочей области сессии (например, в профиле DSH).",
+    "solution": "Писать только внутри рабочей области сессии; для путей вне неё заранее менять политику файлов или просить пользователя о доступе, а не повторять тот же путь после отказа.",
+    "confirmedAt": "2026-12-13",
+    "source": "dsh-observations/journal.jsonl"
+  },
+  {
+    "id": "script-uncaught-exception",
+    "match": "triggerUncaughtException",
+    "tools": ["run_script"],
+    "category": "config_error",
+    "symptom": "Скрипт run_script падает с необработанным исключением — ошибка в самом коде скрипта, а не в конфигурации плагина.",
+    "solution": "Читать первый кадр стека triggerUncaughtException и править сам скрипт (типы аргументов, импорты, пути); не искать причину в cordis.patch.yml.",
+    "confirmedAt": "2026-12-13",
+    "source": "dsh-observations/journal.jsonl"
+  }
+]

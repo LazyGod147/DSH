@@ -461,21 +461,137 @@ export function classify(input) {
  */
 export const RECOMMENDATIONS = {
   sandbox_denied:
-    'Писать только в рабочую область сессии; для путей вне неё заранее менять политику файлов или просить пользователя о доступе — не повторять тот же путь после отказа.',
+    'Писать только в рабочую область сессии; для путей вне неё заранее менять политику файлов или просить пользователя о доступе — не повторять тот же путь после отказа. Отказ из-за именованных каналов (signal pipe, Win32 error 5) лечится расширением прав (sandbox_permissions: danger-full-access), а не повтором того же вызова.',
   command_missing:
     'Не вызывать отсутствующую команду: проверить её наличие (Get-Command/where) или использовать встроенный инструмент; путь/имя команды держать в конфиге.',
   command_failed:
-    'Читать stderr перед повтором: исправить саму причину (код возврата, аргументы, каталог), а не перезапускать ту же команду.',
+    'Исправить причину из stderr (код возврата, аргументы, каталог), а не перезапускать ту же команду. Для run_script помнить: код исполняется как ESM — нужен import / await import(...), а не require(...).',
   config_error:
     'Проверить пресеты агентов и модели в cordis.patch.yml: дубликаты id, существование модели, наличие модуля в зависимостях.',
   budget:
     'Остановить дорогие шаги и спросить пользователя о пополнении; не повторять вызов при 402/429, уменьшить размер задачи.',
   subagent_stall:
-    'Не ждать бесконечно: уменьшить объём задачи субагента, разбить её на части и проверять результат через job_output вместо повторного wait.',
+    '{"timedOut":true} от wait_agent — штатный ответ, а не залипание: реальный признак сбоя — isError или текст о том, что субагент не завершился. Не ждать бесконечно: уменьшить объём задачи, разбить её на части и забирать результат через job_output вместо повторного wait.',
   tool_error:
     'Проверить аргументы вызова инструмента по его схеме; при повторной ошибке переходить на другой инструмент.',
   agent_error:
     'Смотреть сообщение агента целиком и его настройки (персона, инструменты); при повторной ошибке делегировать задачу другому агенту.',
+}
+
+/* ------------------------------------------------------ solutions registry */
+
+/** Directory of the solution registry, next to the plugin in the workspace. */
+export const SOLUTIONS_DIR = 'dsh-solutions'
+/** Machine-readable registry of confirmed fixes, keyed by symptom. */
+export const SOLUTIONS_FILE = 'solutions.json'
+/** Text scanned for a symptom (characters); matches classify's own cap. */
+const SOLUTIONS_SCAN_LIMIT = 2000
+
+function solutionsBuiltin(id) {
+  const proc = globalThis.process
+  if (proc && typeof proc.getBuiltinModule === 'function') return proc.getBuiltinModule(id)
+  throw new Error(`cannot load node builtin '${id}' (process.getBuiltinModule unavailable)`)
+}
+
+/**
+ * The registry path: `$DSH_SOLUTIONS_FILE` when set, otherwise
+ * `<workspace>/dsh-solutions/solutions.json`. The workspace is the parent of
+ * this plugin directory, which also makes a copy of the plugin self-contained.
+ * Never throws: an unknown location just means "no registry".
+ */
+export function solutionsFile() {
+  try {
+    const env = globalThis.process && globalThis.process.env ? globalThis.process.env : {}
+    if (typeof env.DSH_SOLUTIONS_FILE === 'string' && env.DSH_SOLUTIONS_FILE.trim() !== '') {
+      return solutionsBuiltin('path').resolve(env.DSH_SOLUTIONS_FILE)
+    }
+    const url = import.meta.url
+    const here = url.startsWith('file:') ? solutionsBuiltin('url').fileURLToPath(url) : ''
+    if (here === '') return null
+    const p = solutionsBuiltin('path')
+    return p.join(p.dirname(p.dirname(here)), SOLUTIONS_DIR, SOLUTIONS_FILE)
+  } catch {
+    return null
+  }
+}
+
+/** Parse one registry entry; null when the shape is unusable. */
+function normalizeSolution(entry) {
+  if (!entry || typeof entry !== 'object') return null
+  if (typeof entry.match !== 'string' || entry.match === '') return null
+  if (typeof entry.solution !== 'string' || entry.solution === '') return null
+  let pattern
+  try {
+    pattern = new RegExp(entry.match, 'i')
+  } catch {
+    return null
+  }
+  const tools = Array.isArray(entry.tools) ? entry.tools.filter((tool) => typeof tool === 'string' && tool !== '') : []
+  return {
+    id: typeof entry.id === 'string' && entry.id !== '' ? entry.id : entry.match,
+    pattern,
+    tools,
+    category: typeof entry.category === 'string' ? entry.category : '',
+    symptom: typeof entry.symptom === 'string' ? entry.symptom : '',
+    solution: entry.solution,
+    confirmedAt: typeof entry.confirmedAt === 'string' ? entry.confirmedAt : '',
+    source: typeof entry.source === 'string' ? entry.source : '',
+  }
+}
+
+/** Compiled registry, cached per resolved path; a missing file caches "none". */
+let solutionsCache = { file: null, entries: [] }
+
+/**
+ * Read and compile the solution registry. Never throws: a missing, unreadable
+ * or corrupt file simply yields an empty list, so the caller falls back to the
+ * category table. Deterministic: the first matching entry in file order wins.
+ *
+ * @returns {Array<{ id: string, pattern: RegExp, tools: string[], category: string, symptom: string, solution: string, confirmedAt: string, source: string }>}
+ */
+export function loadSolutions() {
+  const file = solutionsFile()
+  if (file === null) return []
+  if (solutionsCache.file === file) return solutionsCache.entries
+  let entries = []
+  try {
+    const raw = solutionsBuiltin('fs').readFileSync(file, 'utf8')
+    const parsed = JSON.parse(raw)
+    if (Array.isArray(parsed)) {
+      entries = parsed.map(normalizeSolution).filter((entry) => entry !== null)
+    }
+  } catch {
+    // Absent or corrupt registry: the category table is the answer.
+    entries = []
+  }
+  solutionsCache = { file, entries }
+  return entries
+}
+
+/** Drop the cached registry (tests, or after the file was edited). */
+export function resetSolutionsCache() {
+  solutionsCache = { file: null, entries: [] }
+}
+
+/**
+ * A confirmed fix for this exact symptom, or null.
+ *
+ * A record matches when its regex is found in the tool output AND its `tools`
+ * list is empty (any tool) or names the tool that produced the output.
+ *
+ * @param {string} text tool output
+ * @param {string | null} [toolName] tool that produced it
+ * @returns {object | null}
+ */
+export function matchSolution(text, toolName) {
+  const haystack = String(text == null ? '' : text).slice(0, SOLUTIONS_SCAN_LIMIT)
+  if (haystack === '') return null
+  const tool = typeof toolName === 'string' && toolName !== '' ? toolName : null
+  for (const entry of loadSolutions()) {
+    if (entry.tools.length > 0 && (tool === null || !entry.tools.includes(tool))) continue
+    if (entry.pattern.test(haystack)) return entry
+  }
+  return null
 }
 
 /** Severity ordering, exported for the aggregate store. */

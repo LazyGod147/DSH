@@ -1091,11 +1091,17 @@ export function apply(ctx, config = {}) {
   /* ---- observer_resolve ---- */
   ctx.tools.register({
     name: 'observer_resolve',
-    description: 'Mark one journal issue resolved by its dedupeKey (a unique prefix is enough).',
+    description:
+      'Mark one journal issue resolved by its dedupeKey (a unique prefix is enough). '
+      + 'Передай reason с описанием фикса, если проблему решил: он сохранится в resolvedReason и в следующей сессии будет виден.',
     parameters: {
       type: 'object',
       properties: {
         key: { type: 'string', description: 'dedupeKey of the issue (or a unique prefix).' },
+        reason: {
+          type: 'string',
+          description: 'Что именно исправлено (пишется в resolvedReason записи issues.json).',
+        },
       },
       required: ['key'],
     },
@@ -1107,14 +1113,17 @@ export function apply(ctx, config = {}) {
       try {
         const key = oneLine(args && args.key)
         if (key === '') return fail('key is required')
+        const reason = oneLine(args && args.reason)
         const journalDir = await journalDirForCall(ctx, exec, settings)
         if (!journalDir) return fail(NO_WORKSPACE_TEXT)
-        const outcome = resolveIssue(journalDir, key)
+        const outcome = resolveIssue(journalDir, key, reason === '' ? {} : { reason })
         if (!outcome.ok) return fail(outcome.error)
+        const resolvedReason = outcome.issue && typeof outcome.issue.resolvedReason === 'string' ? outcome.issue.resolvedReason : ''
         return {
           text: `Проблема ${outcome.issue.key} (${outcome.issue.category}) помечена как resolved.`,
           key: outcome.issue.key,
           status: 'resolved',
+          resolvedReason,
         }
       } catch (error) {
         return fail(error && error.message ? error.message : String(error))

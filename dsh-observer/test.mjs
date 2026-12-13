@@ -41,7 +41,16 @@ import {
   shouldNotify,
   toSummary,
 } from './notify.js'
-import { classify, looksLikeMojibake, readableExcerpt, repairMojibake } from './classifier.js'
+import {
+  classify,
+  loadSolutions,
+  looksLikeMojibake,
+  matchSolution,
+  readableExcerpt,
+  repairMojibake,
+  resetSolutionsCache,
+  solutionsFile,
+} from './classifier.js'
 import {
   JOURNAL_MAX_BYTES,
   dedupeKey,
@@ -58,6 +67,7 @@ import {
   humanInterval,
   loadRecommendations,
   mergeRecommendations,
+  recommendationFor,
   renderReport,
   reportPaths,
   sortOpenIssues,
@@ -833,7 +843,10 @@ await run('report: first session prints both categories as FULL blocks', async (
   assert(text.includes('### sandbox_denied — high'), 'sandbox block')
   assert(text.includes('### command_missing — medium'), 'command_missing block')
   assert(text.includes('Рекомендация: '), 'recommendation text present')
-  assert(text.includes('писать только в рабочую область') || text.includes('Писать только в рабочую область'), 'concrete recommendation')
+  // The solution registry answers by symptom (its wording is the fix for this exact
+  // text); without it the category table is the fallback. Both stay concrete.
+  const concrete = text.includes('писать только в рабочую область') || text.includes('Писать только в рабочую область')
+  assert(concrete || /\[sandbox: file access denied/.test(text), `concrete recommendation:\n${text.slice(0, 600)}`)
   const registry = loadRecommendations(path.join(dir, 'dsh-observations'))
   assert(Object.keys(registry.items).length === 2, 'two registry items')
   for (const item of Object.values(registry.items)) {
@@ -857,7 +870,8 @@ await run('report: second session does NOT announce the problem again, text stay
   const text = readReport(dir)
   assert(!text.includes('### sandbox_denied'), `no repeated full block, got:\n${text}`)
   assert(text.includes('## Все выданные рекомендации'), 'durable reference section')
-  assert(text.includes('Рекомендация: Писать только в рабочую область сессии'), 'text kept in the reference')
+  const concrete = text.includes('Рекомендация: Писать только в рабочую область сессии')
+  assert(concrete || /Рекомендация: Писать только внутри рабочей области сессии/.test(text), 'text kept in the reference')
   assert(text.includes('## Открыто давно (без повторов)'), 'compact section')
   assert(/- \[high\] sandbox_denied · pwsh · «.+» — открыто 2 сессии, 2 раз, впервые \d{4}-\d{2}-\d{2}/.test(text), text)
   assert(text.includes('Новых проблем нет'), 'nothing new in session B')
@@ -988,8 +1002,13 @@ await run('report: recommendation text survives the second session (durable refe
   const denial = ['pwsh', '[sandbox: file access denied under workspace-write mode]']
   await runSession(local, { id: 'sess-a', cwd: dir, events: [denial] })
   const first = readReport(dir)
-  const text = 'Писать только в рабочую область сессии'
-  assert(section(first, 'Новое в этой сессии').includes(`Рекомендация: ${text}`), `full block in session A:\n${first}`)
+  // The registry answers this symptom with its own wording; the category table
+  // (fallback) says "Писать только в рабочую область сессии". Either way the
+  // text is the SAME one in both sections and survives the next session.
+  const match = section(first, 'Новое в этой сессии').match(/Рекомендация: (.+)/)
+  assert(match !== null, `full block in session A:\n${first}`)
+  const text = match[1].trim()
+  assert(/рабоч\S* (?:область|области)/.test(text), `concrete recommendation in session A: ${text}`)
   assert(section(first, 'Все выданные рекомендации').includes(text), `reference in session A:\n${first}`)
 
   await runSession(local, { id: 'sess-b', cwd: dir, events: [denial] })
@@ -1024,7 +1043,11 @@ await run('report: `recommendation` is persisted once and never changes', async 
   const registryPath = reportPaths(path.join(dir, 'dsh-observations')).recommendations
   const first = loadRecommendations(path.join(dir, 'dsh-observations'))
   const itemA = Object.values(first.items)[0]
-  assert(typeof itemA.recommendation === 'string' && itemA.recommendation.includes('Писать только в рабочую область'), 'recommendation stored')
+  // Concrete text, whichever source it came from: the solution registry (by
+  // symptom) or the per-category table (fallback).
+  const concrete = typeof itemA.recommendation === 'string'
+    && (/рабоч\S* (?:область|области)/.test(itemA.recommendation) || /file access denied/.test(itemA.recommendation))
+  assert(concrete, `recommendation stored, got ${itemA.recommendation}`)
   assert(Array.isArray(itemA.tools) && itemA.tools.includes('pwsh'), `tools stored, got ${itemA.tools}`)
   assert(typeof itemA.excerpt === 'string' && itemA.excerpt.length > 0 && itemA.excerpt.length <= 200, 'excerpt stored, <=200 chars')
   assert(itemA.firstSeenSession === 'sess-a', `firstSeenSession, got ${itemA.firstSeenSession}`)
@@ -1057,7 +1080,8 @@ await run('report: a resolved problem keeps its text in the reference with statu
   const reference = section(text, 'Все выданные рекомендации')
   const line = reference.split('\n').find((entry) => entry.includes('sandbox_denied'))
   assert(line && line.includes('— resolved,'), `resolved status in the reference, got: ${line}`)
-  assert(reference.includes('Рекомендация: Писать только в рабочую область сессии'), 'text kept for the resolved one')
+  const concrete = reference.includes('Рекомендация: Писать только в рабочую область сессии')
+  assert(concrete || /Рекомендация: Писать только внутри рабочей области сессии/.test(reference), 'text kept for the resolved one')
   assert(section(text, 'Похоже исправлено').includes('похоже исправлено'), 'resolved section still there')
 })
 
@@ -2218,6 +2242,125 @@ await run('store: resolveIssueByKey tolerates a missing aggregate and repeats sa
   assert(manual.ok === true, 'manual resolve by prefix still works')
   const unknown = resolveIssue(journalDir, 'nope')
   assert(unknown.ok === false && /not found/.test(unknown.error), 'unknown key reports an error')
+})
+
+/* ------------------------------------------------- solutions registry (fixes) */
+
+/** Point the registry at one file for the duration of `fn`, then restore it. */
+async function withSolutions(file, fn) {
+  const saved = process.env.DSH_SOLUTIONS_FILE
+  process.env.DSH_SOLUTIONS_FILE = file
+  resetSolutionsCache()
+  try {
+    await fn()
+  } finally {
+    if (saved === undefined) delete process.env.DSH_SOLUTIONS_FILE
+    else process.env.DSH_SOLUTIONS_FILE = saved
+    resetSolutionsCache()
+  }
+}
+
+/** One temp registry with the two confirmed fixes of the real one. */
+function writeSolutions(entries) {
+  const dir = tmpDir()
+  const file = path.join(dir, 'solutions.json')
+  fs.writeFileSync(file, `${JSON.stringify(entries, null, 2)}\n`, 'utf8')
+  return file
+}
+
+const ESM_SYMPTOM = 'ReferenceError: require is not defined in ES module scope, you can use import instead'
+const PIPE_SYMPTOM = "git : 0 [main] sh (24888) sh.exe: *** fatal error - couldn't create signal pipe, Win32 error 5"
+
+await run('solutions: the shipped registry is valid JSON with the two confirmed fixes', () => {
+  const file = solutionsFile()
+  assert(typeof file === 'string' && path.basename(file) === 'solutions.json', `path, got ${file}`)
+  assert(fs.existsSync(file), `registry exists: ${file}`)
+  const entries = loadSolutions()
+  assert(entries.length >= 2, `at least two entries, got ${entries.length}`)
+  const ids = entries.map((entry) => entry.id)
+  assert(ids.includes('run-script-esm-require'), 'require/ESM entry')
+  assert(ids.includes('msys-signal-pipe-sandbox'), 'signal pipe entry')
+  for (const entry of entries) {
+    assert(entry.solution !== '' && entry.symptom !== '', `${entry.id}: symptom and solution`)
+    assert(entry.confirmedAt !== '' && entry.source !== '', `${entry.id}: provenance`)
+  }
+})
+
+await run('solutions: require is not defined on run_script resolves to the ESM fix', () => {
+  const text = recommendationFor('command_failed', ESM_SYMPTOM, 'run_script')
+  assert(/ES-модул|ESM|import/.test(text), text)
+  assert(/import/.test(text), `names import: ${text}`)
+  assert(!text.includes('Читать stderr'), 'not the generic template')
+  // The registry is keyed by symptom AND tool: another tool keeps the fallback.
+  const other = recommendationFor('command_failed', ESM_SYMPTOM, 'pwsh')
+  assert(other.includes('ESM'), `falls back to the category text: ${other}`)
+})
+
+await run('solutions: signal pipe / Win32 error 5 resolves to the sandbox-permission fix', () => {
+  const text = recommendationFor('command_failed', PIPE_SYMPTOM, 'pwsh')
+  assert(/песочниц|sandbox_permissions|расширением прав/.test(text), text)
+  assert(!text.includes('Читать stderr'), 'not the generic template')
+  // `tools: []` means any tool.
+  const anyTool = recommendationFor('command_failed', PIPE_SYMPTOM, null)
+  assert(anyTool === text, 'matches without a tool name too')
+  const viaPwsh = matchSolution(PIPE_SYMPTOM, 'pwsh')
+  assert(viaPwsh && viaPwsh.id === 'msys-signal-pipe-sandbox', 'matched by id')
+})
+
+await run('solutions: a missing or corrupt registry falls back to the category table', async () => {
+  const missing = path.join(tmpDir(), 'nope', 'solutions.json')
+  await withSolutions(missing, () => {
+    assert(loadSolutions().length === 0, 'no entries')
+    assert(matchSolution(ESM_SYMPTOM, 'run_script') === null, 'no match')
+    const text = recommendationFor('command_failed', ESM_SYMPTOM, 'run_script')
+    assert(text.includes('ESM') && text.includes('import'), `category fallback, got ${text}`)
+  })
+  const corruptFile = path.join(tmpDir(), 'solutions.json')
+  fs.writeFileSync(corruptFile, '{not json at all', 'utf8')
+  await withSolutions(corruptFile, () => {
+    assert(loadSolutions().length === 0, 'corrupt file yields no entries')
+    const text = recommendationFor('sandbox_denied', 'anything', 'pwsh')
+    assert(text.includes('рабочую область'), `category fallback, got ${text}`)
+  })
+  // No text at all: the old single-argument call keeps working.
+  await withSolutions(missing, () => {
+    assert(recommendationFor('budget').includes('пополнении'), 'category only')
+    assert(recommendationFor('unknown-category').includes('observer_resolve'), 'unknown category fallback')
+  })
+})
+
+await run('solutions: a broken regex in the registry is skipped, not thrown', async () => {
+  const file = writeSolutions([{ id: 'broken', match: '([', tools: [], solution: 'nope' }])
+  await withSolutions(file, () => {
+    assert(loadSolutions().length === 0, 'invalid regex dropped')
+    assert(recommendationFor('command_failed', ESM_SYMPTOM, 'run_script').includes('ESM'), 'fallback kept')
+  })
+})
+
+await run('observer_resolve: reason lands in resolvedReason, absent reason keeps old behaviour', async () => {
+  const dir = tmpDir()
+  const local = mount(dir).tools
+  const withReason = await local.get('observer_log').execute(
+    { category: 'command_failed', summary: 'require is not defined in ES module scope', severity: 'medium' },
+    exec(dir),
+  )
+  const resolved = await local.get('observer_resolve').execute(
+    { key: withReason.key.slice(0, 12), reason: 'run_script исполняет ESM: заменить require на import' },
+    exec(dir),
+  )
+  assert(resolved.status === 'resolved', 'resolved')
+  assert(resolved.resolvedReason.includes('ESM'), `returned reason: ${resolved.resolvedReason}`)
+  const stored = loadIssues(dir).issues.find((issue) => issue.key === withReason.key)
+  assert(stored.resolvedReason === 'run_script исполняет ESM: заменить require на import', `stored: ${stored.resolvedReason}`)
+  // Without a reason: the same call shape as before, no resolvedReason field.
+  const plain = await local.get('observer_log').execute(
+    { category: 'tool_error', summary: 'не хватает аргумента инструмента', severity: 'low' },
+    exec(dir),
+  )
+  const old = await local.get('observer_resolve').execute({ key: plain.key.slice(0, 12) }, exec(dir))
+  assert(old.status === 'resolved' && old.resolvedReason === '', 'no reason, no field')
+  const plainStored = loadIssues(dir).issues.find((issue) => issue.key === plain.key)
+  assert(plainStored.status === 'resolved' && plainStored.resolvedReason === undefined, 'resolvedReason absent')
 })
 
 /* ---------------------------------------------------------------- teardown */

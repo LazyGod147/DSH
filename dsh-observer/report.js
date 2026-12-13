@@ -15,7 +15,7 @@
  */
 
 import { loadIssues, resolveIssueByKey } from './store.js'
-import { RECOMMENDATIONS, oneLine } from './classifier.js'
+import { RECOMMENDATIONS, matchSolution, oneLine } from './classifier.js'
 import { FIX_TRIGGER, isNoiseIssue } from './notify.js'
 
 const fs = () => builtin('fs')
@@ -51,9 +51,28 @@ export function reportPaths(journalDir) {
   }
 }
 
-/** Recommendation text for a category (exported table, with a safe fallback). */
-export function recommendationFor(category) {
+/**
+ * Recommendation text for a category, narrowed to the symptom when the text is
+ * known: the confirmed fix from `dsh-solutions/solutions.json` wins, the
+ * per-category table of `RECOMMENDATIONS` is the fallback. Never throws — a
+ * missing registry just means the category answer.
+ *
+ * @param {string} category observer category
+ * @param {string} [text] tool output the category was derived from
+ * @param {string | null} [toolName] tool that produced it
+ * @returns {string}
+ */
+export function recommendationFor(category, text, toolName) {
   const key = typeof category === 'string' ? category : ''
+  if (typeof text === 'string' && text !== '') {
+    let known = null
+    try {
+      known = matchSolution(text, toolName)
+    } catch {
+      known = null
+    }
+    if (known) return known.solution
+  }
   return RECOMMENDATIONS[key] || FALLBACK_RECOMMENDATION
 }
 
@@ -354,7 +373,7 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
         status: 'open',
         // Durable reference: the text is decided once, on first sight, and is
         // never recomputed, so a later rewrite of REPORT.md cannot lose it.
-        recommendation: recommendationFor(category),
+        recommendation: recommendationFor(category, issue.excerpt, tools.length > 0 ? tools[0] : null),
         tools: tools.slice(),
         excerpt,
         firstSeenSession: sessions.length > 0 ? sessions[0] : sessionId || null,
@@ -371,7 +390,10 @@ export function mergeRecommendations({ registry, issues = [], sessionId = null, 
     if (timestamp(item.lastSeen) === null) item.lastSeen = issue.lastSeen || now
     // Text and provenance are filled once and then left alone; only a registry
     // written by an older version (no field at all) is completed here.
-    if (typeof item.recommendation !== 'string' || item.recommendation === '') item.recommendation = recommendationFor(item.category)
+    if (typeof item.recommendation !== 'string' || item.recommendation === '') {
+      const storedTool = Array.isArray(item.tools) && item.tools.length > 0 ? item.tools[0] : null
+      item.recommendation = recommendationFor(item.category, issue.excerpt, storedTool || (tools.length > 0 ? tools[0] : null))
+    }
     if (typeof item.excerpt !== 'string') item.excerpt = excerpt
     if (!Array.isArray(item.tools)) item.tools = tools.slice()
     if (item.firstSeenSession == null) item.firstSeenSession = sessions.length > 0 ? sessions[0] : sessionId || null

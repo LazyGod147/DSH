@@ -1,4 +1,4 @@
-﻿# AGENTS.md — правила для сессий в этом репозитории
+# AGENTS.md — правила для сессий в этом репозитории
 
 ## Что это
 Переносимая настройка DeepSeek Harness (DSH): профиль `desktop` (провайдер CloseRouter,
@@ -27,6 +27,13 @@ CloseRouter billing/guard (`closerouter-billing`), необязательная 
 Набор для передачи собирается скриптом `tools\pack.ps1` из корня репозитория:
 `pwsh -File tools\pack.ps1` → `dsh-friend-kit.zip` в родительской папке.
 `tools\` и `.git` в архив не попадают. Архив в репозиторий не коммитится (см. `.gitignore`).
+
+## Реестр решений повторяющихся сбоев
+Наблюдатель (`dsh-observer`) фиксирует сбои инструментов; подтверждённые фиксы лежат в
+`dsh-solutions\SOLUTIONS.md` (человеку) и `dsh-solutions\solutions.json` (машине: `match` по выводу
+инструмента + `tools`), откуда `recommendationFor` берёт рекомендацию по симптому, а таблица
+`RECOMMENDATIONS` остаётся fallback-ом. Нашёл решение повторяющегося сбоя — запиши его в оба файла;
+закрывая проблему через `observer_resolve`, передавай `reason` с описанием фикса.
 
 ## Сверка с живым профилем
 `pwsh -File tools\sync-profile.ps1` — только чтение: показывает diff живого профиля с
