@@ -58,5 +58,15 @@
     "solution": "Читать первый кадр стека triggerUncaughtException и править сам скрипт (типы аргументов, импорты, пути); не искать причину в cordis.patch.yml.",
     "confirmedAt": "2026-12-13",
     "source": "dsh-observations/journal.jsonl"
+  },
+  {
+    "id": "read-image-model-has-no-vision",
+    "match": "as an image: model [\"']?[^\"'\\n]*[\"']? does(?:n't| not) support|model [\"'][^\"'\\n]+[\"'] does(?:n't| not) support (?:image|vision)",
+    "tools": ["read_image"],
+    "category": "tool_error",
+    "symptom": "read_image не может прочитать валидный PNG/JPEG: файл в порядке, но назначенная модель не поддерживает изображения (например deepseek/deepseek-v4-pro).",
+    "solution": "Делегировать разбор картинки в delegate_designer (он на vision-модели gemini-flash). Не менять модель основной сессии ради картинки и не просить пользователя переключать модель; проверив файл, не повторять read_image на той же модели.",
+    "confirmedAt": "2026-12-13",
+    "source": "session-075903b6"
   }
 ]
