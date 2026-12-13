@@ -1489,7 +1489,7 @@ await run('report: one new high problem is announced once, a repeat adds nothing
   const endOfPass = local.events.get('agent/turn-stopping')[0]
   await result(fakeExec('pwsh', agent), { isError: true, text: 'Duplicate agent preset "coder"' })
   await endOfPass()
-  const reports = () => local.delivered.filter((message) => message.source.summary.includes('новых'))
+  const reports = () => local.delivered.filter((message) => message.source.summary.includes('серьёзн'))
   assert(reports().length === 1, `one report, got ${reports().length}`)
   const text = reports()[0].content[0].text
   assert(text.includes('config_error'), text)
@@ -1514,10 +1514,10 @@ await run('report: several new high problems in one pass -> ONE summary notice',
   await result(fakeExec('closerouter_billing', fakeAgent('root', dir)), { isError: true, text: 'insufficient balance: 0.02 USD' })
   // One pass, one flush: three findings must not become three messages.
   await endOfPass()
-  const reports = local.delivered.filter((message) => message.source.summary.includes('новых'))
+  const reports = local.delivered.filter((message) => message.source.summary.includes('серьёзн'))
   assert(reports.length === 1, `ONE batch notice, got ${reports.length}`)
   const text = reports[0].content[0].text
-  assert(text.includes('3 новых'), `count in the text:\n${text}`)
+  assert(text.includes('3 новые серьёзные проблемы'), `count in the text:\n${text}`)
   for (const category of ['config_error', 'budget']) assert(text.includes(category), `category ${category}:\n${text}`)
   assert(reports[0].source.summary.length <= 120, 'batch summary capped')
   // Each issue is marked, so a later pass does not repeat them.
@@ -1925,7 +1925,7 @@ await run('target delivery: the notice is injected into the dedicated session, n
     { isError: true, text: 'Duplicate agent preset "coder"' },
   )
   await local.events.get('agent/turn-stopping')[0]()
-  const reports = local.calls.filter((call) => call.message.source.summary.includes('новых'))
+  const reports = local.calls.filter((call) => call.message.source.summary.includes('серьёзн'))
   assert(reports.length === 1, `one batch report, got ${reports.length}`)
   assert(reports[0].to === 'sess-target', `batch goes to the target too, got ${reports[0].to}`)
   assert(!local.calls.some((call) => call.to === 'root'), 'the root session received nothing')

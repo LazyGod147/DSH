@@ -239,7 +239,7 @@ export function highBatchText(issues) {
   const n = list.length
   const head = n === 1
     ? 'Наблюдатель DSH: новая серьёзная проблема'
-    : `Наблюдатель DSH: ${n} новых серьёзных ${plural(n, 'проблема', 'проблемы', 'проблем')}`
+    : `Наблюдатель DSH: ${n} ${plural(n, 'новая серьёзная проблема', 'новые серьёзные проблемы', 'новых серьёзных проблем')}`
   const lines = [`${head}.`]
   lines.push(`Категории: ${categoriesOf(list).join(', ')}.`)
   for (const issue of list.slice(0, 5)) {
@@ -337,7 +337,10 @@ export function buildNotice(event) {
     if (issues.length === 0) return { key: `${HIGH_BATCH_PREFIX}:empty`, severity: REPORTED_SEVERITY, text: '', summary: '' }
     const text = highBatchText(issues)
     const n = issues.length
-    const summary = toSummary(`${n} новых ${REPORTED_SEVERITY}: ${categoriesOf(issues).join(', ')}. Напишите «${FIX_TRIGGER}».`)
+    // «1 новых» reads wrong: the count agrees with the noun, and the severity is
+    // named in Russian rather than leaked as the internal «high» token.
+    const word = plural(n, 'новая серьёзная проблема', 'новые серьёзные проблемы', 'новых серьёзных проблем')
+    const summary = toSummary(`${n} ${word}: ${categoriesOf(issues).join(', ')}. Напишите «${FIX_TRIGGER}».`)
     return { key: highBatchKey(issues), severity: REPORTED_SEVERITY, text, summary }
   }
   const category = input.category || 'unknown'
