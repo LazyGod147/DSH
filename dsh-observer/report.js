@@ -16,6 +16,7 @@
 
 import { loadIssues } from './store.js'
 import { RECOMMENDATIONS, oneLine } from './classifier.js'
+import { FIX_TRIGGER, isNoiseIssue } from './notify.js'
 
 const fs = () => builtin('fs')
 const path = () => builtin('path')
@@ -54,6 +55,87 @@ export function reportPaths(journalDir) {
 export function recommendationFor(category) {
   const key = typeof category === 'string' ? category : ''
   return RECOMMENDATIONS[key] || FALLBACK_RECOMMENDATION
+}
+
+/* --------------------------------------------------------- open-issue digest */
+
+/** Severity ordering for the digest: high first. */
+const SEVERITY_ORDER = { high: 3, medium: 2, low: 1 }
+/** Excerpt shown next to one issue in the digest (characters). */
+export const DIGEST_EXCERPT = 120
+
+/** Numeric rank of a severity, for sorting. */
+function severityRank(value) {
+  return SEVERITY_ORDER[value] || 0
+}
+
+/**
+ * Open issues, highest severity first, then the most frequent.
+ * Pure: works on plain aggregate rows.
+ *
+ * @param {object[]} issues aggregate rows
+ * @returns {object[]} sorted copy
+ */
+export function sortOpenIssues(issues) {
+  const list = Array.isArray(issues) ? issues.filter((issue) => issue && typeof issue === 'object') : []
+  return list
+    .filter((issue) => issue.status !== 'resolved')
+    .slice()
+    .sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || (Number(b.count) || 0) - (Number(a.count) || 0))
+}
+
+/**
+ * Short digest of the open issues for `observer_report`: header counters, the
+ * open list (severity, count, category, excerpt, recommendation), one line for
+ * the filtered noise, and the call to action.
+ *
+ * @param {{ issues?: object[], limit?: number, journalDir?: string | null, path?: string | null }} input
+ * @returns {string} markdown-ish plain text
+ */
+export function buildOpenSummary({ issues = [], limit = 10, journalDir = null, path = null } = {}) {
+  const all = Array.isArray(issues) ? issues.filter((issue) => issue && typeof issue === 'object') : []
+  const open = sortOpenIssues(all)
+  const resolved = all.length - open.length
+  const noisy = open.filter((issue) => isNoiseIssue(issue))
+  const real = open.filter((issue) => !isNoiseIssue(issue))
+  const newHigh = real.filter((issue) => issue.severity === 'high').length
+
+  if (all.length === 0) {
+    return 'Проблем нет: журнал пуст, исправлять нечего.'
+  }
+
+  const lines = []
+  lines.push('# Наблюдения DSH: открытые проблемы')
+  lines.push('')
+  lines.push(`Всего: ${all.length} · открыто: ${open.length} · решено: ${resolved} · новых high: ${newHigh}.`)
+  if (typeof path === 'string' && path !== '') lines.push(`Журнал: ${path}`)
+  lines.push('')
+
+  if (real.length === 0) {
+    lines.push(noisy.length > 0 ? 'Открытых проблем нет: всё, что осталось, скрыто как шум.' : 'Открытых проблем нет.')
+  } else {
+    const shown = real.slice(0, limit)
+    shown.forEach((issue, index) => {
+      const category = issue.category || 'unknown'
+      const severity = issue.severity || 'low'
+      const count = Number(issue.count) || 0
+      const excerpt = oneLine(issue.excerpt).slice(0, DIGEST_EXCERPT)
+      const key = typeof issue.key === 'string' ? issue.key.slice(0, 12) : '—'
+      lines.push(`${index + 1}. [${severity}] ${category} ×${count} · ключ ${key}`)
+      if (excerpt !== '') lines.push(`   Пример: ${excerpt}`)
+      lines.push(`   Рекомендация: ${recommendationFor(category)}`)
+    })
+    if (real.length > shown.length) lines.push(`… и ещё ${real.length - shown.length}: увеличьте limit.`)
+  }
+
+  if (noisy.length > 0) {
+    lines.push('')
+    lines.push(`${noisy.length} ${plural(noisy.length, 'проблема скрыта', 'проблемы скрыты', 'проблем скрыто')} как шум (отказы политики доступа, разовые тестовые скрипты, сетевые таймауты); они остались в REPORT.md и issues.json.`)
+  }
+  lines.push('')
+  lines.push(`Напишите «${FIX_TRIGGER}», чтобы исправить открытые проблемы.`)
+  if (typeof journalDir === 'string' && journalDir !== '') lines.push(`Каталог журнала: ${journalDir}`)
+  return lines.join('\n')
 }
 
 /** One-line, length-capped excerpt for the registry. */

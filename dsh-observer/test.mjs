@@ -18,6 +18,7 @@ import {
   pendingSnapshot,
   pinnedDir,
   pinnedWorkspace,
+  registerFixCommand,
   resetJournalState,
   resetNotifyState,
   resolveJournalDir,
@@ -25,17 +26,22 @@ import {
   rootSession,
   stuckReasons,
 } from './index.js'
+import { DEFAULT_TARGET_TITLE, createTargetResolver, findTargetSession, normalizeTitle } from './target.js'
 import {
   buildNotice,
+  clip,
   deliverNotice,
   emptyNotifications,
+  highIssueKey,
+  isNoiseIssue,
   loadNotifications,
   markNotified,
   notificationPaths,
   saveNotifications,
   shouldNotify,
+  toSummary,
 } from './notify.js'
-import { classify } from './classifier.js'
+import { classify, looksLikeMojibake, readableExcerpt, repairMojibake } from './classifier.js'
 import {
   JOURNAL_MAX_BYTES,
   dedupeKey,
@@ -1254,12 +1260,20 @@ await run('notify: a new category is delivered once, a repeat is not', async () 
   local.events.get('session/created')[0](fakeSession('root', dir))
   const result = local.events.get('tools/result')[0]
   const agent = fakeAgent('root', dir)
-  await result(fakeExec('pwsh', agent), { isError: true, text: '[sandbox: file access denied under workspace-write mode]' })
+  // A refusal of the DSH profile is noise: it is journalled but never announced,
+  // so the count below is the category notice alone.
+  const denial = `[sandbox: file access denied under workspace-write mode] C:\\Users\\u\\.dsh\\profiles\\desktop\\cordis.patch.yml`
+  await result(fakeExec('pwsh', agent), { isError: true, text: denial })
+  assert(local.delivered.length === 0, `noise is not announced, got ${local.delivered.length}`)
+  await result(fakeExec('pwsh', agent), { isError: true, text: 'CommandNotFoundException: pnpm' })
   assert(local.delivered.length === 1, `one notice, got ${local.delivered.length}`)
-  await result(fakeExec('pwsh', agent), { isError: true, text: '[sandbox: file access denied under workspace-write mode]' })
+  // Different arguments AND excerpt: three identical failing calls in a row
+  // would also trip the (unrelated) retry-loop detector.
+  const other = { ...fakeExec('pwsh', agent), arguments: { command: 'tsc --noEmit' } }
+  await result(other, { isError: true, text: 'CommandNotFoundException: tsc' })
   assert(local.delivered.length === 1, `no second notice, got ${local.delivered.length}`)
   const sent = loadNotifications(path.join(dir, 'dsh-observations')).sent
-  assert(Object.keys(sent).includes('issue:sandbox_denied'), `registry key, got ${Object.keys(sent).join(',')}`)
+  assert(Object.keys(sent).includes('issue:command_missing'), `registry key, got ${Object.keys(sent).join(',')}`)
 })
 
 await run('notify: followup receives a schedule/notice message with a short summary', async () => {
@@ -1377,6 +1391,694 @@ await run('notify: stuck too-long after 21 minutes from the first call', async (
   assert(notice.key === 'stuck:root:too-long' && notice.text.includes('21'), notice.text)
   tracker.forget('root')
   assert(tracker.size() === 0, 'state cleared on flush')
+})
+
+/* ------------------------------------------- delivery: inject, not followup */
+
+/** Plugin instance whose agent records which delivery method was used. */
+function mountDelivery(journalDir, { inject = true, followup = true } = {}) {
+  resetJournalState()
+  resetNotifyState()
+  const calls = []
+  const events = new Map()
+  const agents = new Map()
+  const agent = {}
+  if (inject) agent.inject = async (message) => { calls.push({ method: 'inject', message }) }
+  if (followup) agent.followup = async (message) => { calls.push({ method: 'followup', message }) }
+  agents.set('root', agent)
+  const ctx = {
+    on(event, handler) {
+      const list = events.get(event) || []
+      list.push(handler)
+      events.set(event, list)
+    },
+    tools: { register() {} },
+    agents,
+    get: (name) => (name === 'agents' ? agents : undefined),
+  }
+  apply(ctx, { ...(journalDir ? { journalDir } : {}) })
+  return { calls, events }
+}
+
+await run('deliverNotice: uses inject when available (a report must not start a turn)', async () => {
+  const dir = tmpDir()
+  const local = mountDelivery(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  await local.events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: 'CommandNotFoundException: pnpm' },
+  )
+  assert(local.calls.length === 1, `one delivery, got ${local.calls.length}`)
+  assert(local.calls[0].method === 'inject', `inject expected, got ${local.calls[0].method}`)
+  const message = local.calls[0].message
+  assert(message.role === 'user' && message.source.kind === 'schedule', 'same message shape as before')
+  assert(message.source.summary.length <= 120, `summary ${message.source.summary.length}`)
+  assert(message.content[0].text.includes('Почини'), 'the notice itself says what to do next')
+})
+
+await run('deliverNotice: falls back to followup when the agent has no inject', async () => {
+  const dir = tmpDir()
+  const local = mountDelivery(undefined, { inject: false })
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  await local.events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: 'CommandNotFoundException: pnpm' },
+  )
+  assert(local.calls.length === 1, `one delivery, got ${local.calls.length}`)
+  assert(local.calls[0].method === 'followup', `followup expected, got ${local.calls[0].method}`)
+  assert(local.calls[0].message.source.summary.length <= 120, 'summary capped in the fallback too')
+})
+
+await run('deliverNotice: a throwing inject is contained and never breaks the turn', async () => {
+  const dir = tmpDir()
+  resetJournalState()
+  resetNotifyState()
+  const events = new Map()
+  const agents = new Map([['root', { async inject() { throw new Error('boom') } }]])
+  apply(
+    {
+      on(event, handler) {
+        const list = events.get(event) || []
+        list.push(handler)
+        events.set(event, list)
+      },
+      tools: { register() {} },
+      agents,
+      get: (name) => (name === 'agents' ? agents : undefined),
+    },
+    { journalDir: path.join(dir, 'dsh-observations') },
+  )
+  events.get('session/created')[0](fakeSession('root', dir))
+  await events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: 'CommandNotFoundException: pnpm' },
+  )
+  // The journal write happened anyway: a delivery failure costs a notice, not data.
+  assert(loadIssues(path.join(dir, 'dsh-observations')).issues.length === 1, 'journal still written')
+})
+
+/* ----------------------------------------------- report of NEW high problems */
+
+await run('report: one new high problem is announced once, a repeat adds nothing', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const agent = fakeAgent('root', dir)
+  const result = local.events.get('tools/result')[0]
+  // The high problems of a pass are announced at its end, not per event.
+  const endOfPass = local.events.get('agent/turn-stopping')[0]
+  await result(fakeExec('pwsh', agent), { isError: true, text: 'Duplicate agent preset "coder"' })
+  await endOfPass()
+  const reports = () => local.delivered.filter((message) => message.source.summary.includes('новых'))
+  assert(reports().length === 1, `one report, got ${reports().length}`)
+  const text = reports()[0].content[0].text
+  assert(text.includes('config_error'), text)
+  assert(text.includes('Почини'), 'call to action present')
+  assert(reports()[0].source.summary.length <= 120, 'summary capped')
+  // A second pass over the same problem announces nothing new.
+  const again = { ...fakeExec('pwsh', agent), arguments: { command: 'other' } }
+  await result(again, { isError: true, text: 'Duplicate agent preset "coder"' })
+  await endOfPass()
+  assert(reports().length === 1, `no second report, got ${reports().length}`)
+})
+
+await run('report: several new high problems in one pass -> ONE summary notice', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const result = local.events.get('tools/result')[0]
+  const endOfPass = local.events.get('agent/turn-stopping')[0]
+  // Three distinct high problems (different categories and excerpts).
+  await result(fakeExec('pwsh', fakeAgent('root', dir)), { isError: true, text: 'Duplicate agent preset "coder"' })
+  await result(fakeExec('pwsh', fakeAgent('root', dir)), { isError: true, text: 'Unknown model deepseek-x' })
+  await result(fakeExec('closerouter_billing', fakeAgent('root', dir)), { isError: true, text: 'insufficient balance: 0.02 USD' })
+  // One pass, one flush: three findings must not become three messages.
+  await endOfPass()
+  const reports = local.delivered.filter((message) => message.source.summary.includes('новых'))
+  assert(reports.length === 1, `ONE batch notice, got ${reports.length}`)
+  const text = reports[0].content[0].text
+  assert(text.includes('3 новых'), `count in the text:\n${text}`)
+  for (const category of ['config_error', 'budget']) assert(text.includes(category), `category ${category}:\n${text}`)
+  assert(reports[0].source.summary.length <= 120, 'batch summary capped')
+  // Each issue is marked, so a later pass does not repeat them.
+  const sent = loadNotifications(path.join(dir, 'dsh-observations')).sent
+  const highKeys = Object.keys(sent).filter((key) => key.startsWith('high:'))
+  assert(highKeys.length === 3, `three high keys, got ${highKeys.join(',')}`)
+  assert(Object.keys(sent).some((key) => key.startsWith('high-batch:')), 'batch key marked')
+})
+
+await run('isNoiseIssue: three noise kinds are recognised, a real problem is not', () => {
+  const noise = [
+    { category: 'sandbox_denied', severity: 'high', excerpt: '[sandbox: file access denied under workspace-write mode] C:\\Users\\u\\.dsh\\profiles\\desktop\\cordis.patch.yml' },
+    { category: 'sandbox_denied', severity: 'high', excerpt: 'Error: EPERM: operation not permitted, open ...app.asar\\dsh\\node_modules' },
+    { category: 'command_failed', severity: 'medium', excerpt: 'exit code: 1 --- stderr --- file:///C:/Users/843E~1/AppData/Local/Temp/dsh-run-23564-mxlszq29-1n9zea.mjs:3 console.log' },
+    { category: 'tool_error', severity: 'low', excerpt: 'Error: web fetch failed: the connection timed out (UND_ERR_CONNECT_TIMEOUT): Connect Timeout Error' },
+  ]
+  for (const issue of noise) assert(isNoiseIssue(issue), `noise expected: ${issue.excerpt.slice(0, 60)}`)
+  const real = { category: 'config_error', severity: 'high', excerpt: 'Duplicate agent preset "coder"' }
+  assert(!isNoiseIssue(real), 'a broken preset is a real problem')
+  assert(!isNoiseIssue({ category: 'command_missing', severity: 'medium', excerpt: 'CommandNotFoundException: pnpm' }), 'a missing command is real')
+  assert(!isNoiseIssue(null) && !isNoiseIssue({}), 'garbage is not noise')
+})
+
+await run('noise: stays in the journal and in the report, but is never reported in chat', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const agent = fakeAgent('root', dir)
+  const result = local.events.get('tools/result')[0]
+  const denial = '[sandbox: file access denied under workspace-write mode] C:\\Users\\u\\.dsh\\profiles\\desktop\\cordis.patch.yml'
+  await result(fakeExec('pwsh', agent), { isError: true, text: denial })
+  // The journal keeps it...
+  const journalDir = path.join(dir, 'dsh-observations')
+  assert(loadIssues(journalDir).issues.length === 1, 'issue recorded')
+  // ...and no notice of any kind was sent for it.
+  assert(local.delivered.length === 0, `no chat notice for noise, got ${local.delivered.length}`)
+  // The end-of-session report still contains it.
+  writeSessionReport(journalDir, { sessionId: 'root', cwd: dir })
+  const report = fs.readFileSync(reportPaths(journalDir).report, 'utf8')
+  assert(report.includes('sandbox_denied'), 'noise is still in REPORT.md')
+})
+
+await run('observer_report: header counters, recommendation text and the "Почини" hint', async () => {
+  const dir = tmpDir()
+  const local = mount(dir).tools
+  // `mount(dir)` pins the journal to `dir` itself (config.journalDir), so the
+  // fixture must write into the same directory the tool reads.
+  recordEvent(dir, { category: 'config_error', severity: 'high', tool: 'pwsh', excerpt: 'Duplicate agent preset "coder"' })
+  recordEvent(dir, { category: 'command_missing', severity: 'medium', tool: 'pwsh', excerpt: 'CommandNotFoundException: pnpm' })
+  recordEvent(dir, { category: 'tool_error', severity: 'low', tool: 'read', excerpt: 'Error: web fetch failed: the connection timed out (UND_ERR_CONNECT_TIMEOUT)' })
+  const out = await local.get('observer_report').execute({ days: 0 }, exec(dir))
+  assert(/Всего: 3 · открыто: 3 · решено: 0 · новых high: 1\./.test(out.text), `header:\n${out.text}`)
+  // Sorted by severity: high first, then medium. The low network timeout is
+  // filtered as noise, so it is NOT in the list — it is counted on its own line.
+  const order = ['config_error', 'command_missing'].map((category) => out.text.indexOf(category))
+  assert(order.every((at) => at !== -1), `real categories listed:\n${out.text}`)
+  assert(order[0] < order[1], `sorted by severity:\n${out.text}`)
+  assert(!/\[low\]/.test(out.text), `noise is not in the list:\n${out.text}`)
+  assert(out.text.includes('Рекомендация: Проверить пресеты агентов'), 'recommendation text present')
+  assert(/1 проблема скрыта/.test(out.text), `noise line:\n${out.text}`)
+  assert(out.text.trimEnd().includes('Напишите «Почини», чтобы исправить открытые проблемы.'), 'hint last')
+})
+
+await run('observer_report: an empty journal says there are no problems', async () => {
+  const dir = tmpDir()
+  // `mount(dir)` pins the journal to `dir`; an empty journal must be a real
+  // file there (issues.json), not a missing directory.
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(journalPaths(dir).issues, `${JSON.stringify({ version: 1, issues: [] }, null, 2)}\n`, 'utf8')
+  const out = await mount(dir).tools.get('observer_report').execute({ days: 0 }, exec(dir))
+  assert(out.text.includes('Проблем нет'), out.text)
+  assert(!out.text.includes('Напишите'), 'no call to action when there is nothing to fix')
+})
+
+await run('clip/toSummary: a long text is cut to 120 characters', () => {
+  const long = 'x'.repeat(400)
+  assert(clip(long).length === 120, `clip ${clip(long).length}`)
+  assert(clip(long).endsWith('…'), 'ellipsis')
+  assert(clip('short') === 'short', 'short text untouched')
+  const summary = toSummary(`${long}\nsecond line`)
+  assert(summary.length <= 120, `toSummary ${summary.length}`)
+  assert(!summary.includes('\n'), 'one line')
+})
+
+/* -------------------------------------------------------------- fix command */
+
+await run('fix command: registers under the validator name and returns a short task', () => {
+  const dir = tmpDir()
+  resetJournalState()
+  resetNotifyState()
+  const registered = []
+  const ctx = {
+    on() {},
+    tools: { register() {} },
+    commands: { register: (definition) => registered.push(definition) },
+  }
+  apply(ctx, { journalDir: path.join(dir, 'dsh-observations') })
+  assert(registered.length === 1, `one command, got ${registered.length}`)
+  const definition = registered[0]
+  assert(/^[a-z][a-z0-9_-]*$/.test(definition.name), `validator name, got ${definition.name}`)
+  assert(definition.name === 'fix', definition.name)
+  assert(typeof definition.description === 'string' && definition.description.trim() !== '', 'description')
+  recordEvent(path.join(dir, 'dsh-observations'), { category: 'config_error', severity: 'high', excerpt: 'Duplicate agent preset' })
+  const result = definition.handler({ rawInput: '', agent: null, signal: new AbortController().signal })
+  assert(result.kind === 'success', `kind ${result.kind}`)
+  assert(result.text.includes('observer_report'), 'the task starts from the report')
+  assert(result.text.includes('observer_resolve'), 'each issue is closed through the tool')
+  assert(result.text.includes('по ОДНОЙ'), 'one problem at a time')
+})
+
+await run('fix command: a composition without ctx.commands is not an error', () => {
+  assert(registerFixCommand({ on() {}, tools: { register() {} } }) === false, 'missing registry')
+  assert(registerFixCommand({ commands: { register() { throw new Error('duplicate') } } }) === false, 'a rejecting registry never throws')
+  assert(registerFixCommand(null) === false, 'no ctx at all')
+})
+
+/* -------------------------------- false failures: exec output is DATA, not a failure */
+
+await run('classify: exec output with marker words and exit 0 is NOT a failure', () => {
+  // The real incident: a printed test log and a file listing were reported as
+  // two high `sandbox_denied` problems, because their text merely contained
+  // "FAIL" / "sandbox_denied" / "access denied".
+  const dumps = [
+    '=== строки, начинающиеся с FAIL ===\n211: FAIL report: one new high problem is announced once',
+    'Name             Length\n----             ------\nclassifier.js    11480\ncordis.patch.yml   691',
+    'PASS noise: sandbox_denied stays in the journal and in the report',
+    'notify.js:126:const DENIAL_TEXT = /sandbox: file access denied|access denied under/i',
+    'commit: fix access denied under workspace-write mode',
+    'error: 0 problems found',
+  ]
+  for (const text of dumps) {
+    assert(classify({ toolName: 'pwsh', text, isError: false }) === null, `zero exit, got ${classify({ toolName: 'pwsh', text, isError: false })?.category}: ${text.slice(0, 40)}`)
+    // A reported exit status of 0 is authoritative too.
+    assert(classify({ toolName: 'pwsh', text, isError: false, exitCode: 0 }) === null, `exitCode 0: ${text.slice(0, 40)}`)
+  }
+})
+
+await run('classify: a real exec failure is still caught', () => {
+  const cases = [
+    ['exit code + payload', { toolName: 'pwsh', text: 'exit code: 1\nError: EPERM: operation not permitted, open app.asar', isError: false }, 'sandbox_denied'],
+    ['reported exitCode 1 + payload', { toolName: 'pwsh', text: 'Error: build failed', isError: false, exitCode: 1 }, 'command_failed'],
+    ['harness flagged', { toolName: 'pwsh', text: 'CommandNotFoundException: pnpm', isError: true }, 'command_missing'],
+    ['bare refusal banner', { toolName: 'pwsh', text: '[sandbox: file access denied under workspace-write mode]', isError: false }, 'sandbox_denied'],
+    ['bare ru cmdlet banner', { toolName: 'pwsh', text: 'pnpm : не распознано как имя командлета', isError: false }, 'command_missing'],
+  ]
+  for (const [label, input, expected] of cases) {
+    const verdict = classify(input)
+    assert(verdict !== null && verdict.category === expected, `${label}: expected ${expected}, got ${verdict && verdict.category}`)
+  }
+})
+
+/* ------------------------------------------- excerpt: one readable line, no dump */
+
+await run('readableExcerpt: drops table headers and separators, keeps the point', () => {
+  const listing = 'Name             Length\n----             ------\nclassifier.js    11480\ncordis.patch.yml   691'
+  const fromListing = readableExcerpt(listing)
+  assert(!/----/.test(fromListing), `no separator rule: ${fromListing}`)
+  assert(!/^Name Length$/.test(fromListing), `no table header: ${fromListing}`)
+  const log = '=== строки, начинающиеся с FAIL ===\n211: FAIL report: one new high problem is announced once'
+  const fromLog = readableExcerpt(log)
+  assert(!fromLog.startsWith('==='), `no section banner: ${fromLog}`)
+  assert(fromLog.includes('FAIL report'), `the informative line survives: ${fromLog}`)
+  assert(!fromLog.includes('\n'), 'one line only')
+})
+
+await run('readableExcerpt: cut on a word boundary, never mid-word', () => {
+  const long = 'Error: ' + 'word '.repeat(80)
+  const out = readableExcerpt(long)
+  assert(out.length <= 160, `length ${out.length}`)
+  assert(out.endsWith('…'), 'ellipsis marks the cut')
+  // The character before the ellipsis must end a word, not slice one.
+  const body = out.slice(0, -1)
+  assert(!/word$/.test(body.slice(-4)) || body.endsWith('word'), 'cut after a whole word')
+  assert(/word$/.test(body), `cut on a boundary: ${JSON.stringify(body.slice(-12))}`)
+})
+
+/* ------------------------------------- encoding: Russian stays UTF-8 end to end */
+
+await run('encoding: mojibake excerpt is repaired, Russian round-trips byte-for-byte', () => {
+  const clean = '=== строки, начинающиеся с fail ==='
+  // The exact corruption: UTF-8 bytes read through windows-1251.
+  const misread = new TextDecoder('windows-1251').decode(Buffer.from(clean, 'utf8'))
+  assert(misread !== clean, 'the fixture really is mojibake')
+  assert(/СЃ|РЅ|Рѕ/.test(misread), `fixture looks broken: ${misread}`)
+  assert(looksLikeMojibake(misread), 'detected as mojibake')
+  assert(repairMojibake(misread) === clean, `repaired: ${repairMojibake(misread)}`)
+  // The key built from the broken text equals the key built from clean text.
+  const brokenKey = highIssueKey({ category: 'sandbox_denied', excerpt: misread })
+  const cleanKey = highIssueKey({ category: 'sandbox_denied', excerpt: clean })
+  assert(brokenKey === cleanKey, `key repaired:\n${brokenKey}\n${cleanKey}`)
+  assert(!/СЃ|РЅ|РІ|Рѕ/.test(brokenKey), `no mojibake in the key: ${brokenKey}`)
+  // JSON round-trip is byte-identical.
+  const back = JSON.parse(JSON.stringify({ key: cleanKey, excerpt: readableExcerpt(misread) }))
+  assert(back.key === cleanKey, 'key round-trips')
+  assert(back.excerpt === clean, `excerpt round-trips: ${back.excerpt}`)
+  assert(Buffer.from(back.excerpt, 'utf8').equals(Buffer.from(clean, 'utf8')), 'same UTF-8 bytes')
+})
+
+await run('encoding: real Russian is never touched by the guard', () => {
+  const texts = [
+    'Ошибка: файл не найден',
+    'Проверить пресеты агентов и модели в cordis.patch.yml',
+    'Наблюдатель DSH: новая проблема — config_error (high).',
+    'Рекомендация: читать stderr перед повтором',
+  ]
+  for (const text of texts) {
+    assert(!looksLikeMojibake(text), `not mojibake: ${text}`)
+    assert(repairMojibake(text) === text, `untouched: ${text}`)
+  }
+})
+
+await run('encoding: a delivered notice carries clean Russian', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const misread = new TextDecoder('windows-1251').decode(Buffer.from('=== строки, начинающиеся с fail ===', 'utf8'))
+  await local.events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: `[sandbox: file access denied] ${misread}` },
+  )
+  await local.events.get('agent/turn-stopping')[0]()
+  for (const message of local.delivered) {
+    const text = message.content[0].text
+    assert(!/СЃ|РЅ|Рѕ/.test(text), `no mojibake in the notice:\n${text}`)
+    assert(!/СЃ|РЅ|Рѕ/.test(message.source.summary), `no mojibake in the summary: ${message.source.summary}`)
+  }
+})
+
+/* --------------------------------------- dedicated session «Проблемы DSH» */
+
+const WS = 'C:/Users/Никита/Documents/deepseek-harness/default-workspace'
+const OTHER_WS = 'C:/Users/Никита/Documents/other-project'
+
+/** A session record as `sessionQuery.filterSessions` returns it. */
+function sessionRecord(id, cwd, title, createdAt = 1000) {
+  return { header: { id, cwd, createdAt, title }, live: true, persisted: true }
+}
+
+await run('target: finds «Проблемы DSH» in the requested workspace', () => {
+  assert(DEFAULT_TARGET_TITLE === 'Проблемы DSH', `default title ${DEFAULT_TARGET_TITLE}`)
+  const sessions = [
+    sessionRecord('sess-a', WS, 'Проблемы DSH', 2000),
+    sessionRecord('sess-b', WS, 'Рефакторинг плагина', 3000),
+  ]
+  assert(findTargetSession(sessions, 'Проблемы DSH', { workspace: WS }) === 'sess-a', 'exact match')
+  // The workspace comparison must survive a different slash and case spelling.
+  const slashed = WS.replace(/\//g, '\\')
+  assert(findTargetSession(sessions, 'Проблемы DSH', { workspace: slashed }) === 'sess-a', 'backslashes')
+})
+
+await run('target: title match ignores case and extra spaces', () => {
+  const sessions = [
+    sessionRecord('sess-a', WS, 'Проблемы DSH', 2000),
+    sessionRecord('sess-b', WS, 'Рефакторинг', 3000),
+  ]
+  assert(normalizeTitle('  проблемы   dsh  ') === 'проблемы dsh', 'normalized')
+  assert(findTargetSession(sessions, '  проблемы dsh  ', { workspace: WS }) === 'sess-a', 'lower case')
+  assert(findTargetSession(sessions, 'ПРОБЛЕМЫ    DSH', { workspace: WS }) === 'sess-a', 'upper case + spaces')
+  assert(findTargetSession([sessionRecord('sess-c', WS, '  проблемы   dsh ')],
+    'Проблемы DSH', { workspace: WS }) === 'sess-c', 'title itself untidy')
+})
+
+await run('target: a look-alike title in another workspace is never picked', () => {
+  const sessions = [
+    sessionRecord('sess-other', OTHER_WS, 'Проблемы DSH', 9000),
+    sessionRecord('sess-mine', WS, 'Проблемы DSH', 1000),
+  ]
+  assert(findTargetSession(sessions, 'Проблемы DSH', { workspace: WS }) === 'sess-mine', 'workspace wins over age')
+  assert(findTargetSession([sessionRecord('sess-other', OTHER_WS, 'Проблемы DSH')],
+    'Проблемы DSH', { workspace: WS }) === null, 'other workspace only -> null')
+  assert(findTargetSession([sessionRecord('sess-x', WS, 'Проблемы DSH (старая)')],
+    'Проблемы DSH', { workspace: WS }) === null, 'a longer title is not a match')
+})
+
+await run('target: several matches -> the freshest one', () => {
+  const sessions = [
+    sessionRecord('sess-old', WS, 'Проблемы DSH', 1000),
+    sessionRecord('sess-new', WS, 'Проблемы DSH', 5000),
+    sessionRecord('sess-mid', WS, 'Проблемы DSH', 3000),
+  ]
+  assert(findTargetSession(sessions, 'Проблемы DSH', { workspace: WS }) === 'sess-new', 'newest createdAt')
+  // Equal creation time: the later human prompt wins.
+  const sameAge = [
+    { ...sessionRecord('sess-p1', WS, 'Проблемы DSH', 1000), lastPromptAt: 10 },
+    { ...sessionRecord('sess-p2', WS, 'Проблемы DSH', 1000), lastPromptAt: 20 },
+  ]
+  assert(findTargetSession(sameAge, 'Проблемы DSH', { workspace: WS }) === 'sess-p2', 'lastPromptAt tie-break')
+})
+
+await run('target: no match is a plain null, not an error', () => {
+  assert(findTargetSession([], 'Проблемы DSH', { workspace: WS }) === null, 'empty list')
+  assert(findTargetSession(null, 'Проблемы DSH', { workspace: WS }) === null, 'no list at all')
+  assert(findTargetSession([sessionRecord('sess-a', WS, 'Другая сессия')],
+    'Проблемы DSH', { workspace: WS }) === null, 'nothing matches')
+  assert(findTargetSession([sessionRecord('sess-a', WS, 'Проблемы DSH')], '   ') === null, 'empty title never matches')
+})
+
+/**
+ * Plugin instance with two agents: the root session the user works in and the
+ * dedicated target session. `agents.get` is the live-agent lookup, `inject`
+ * records who received what.
+ */
+function mountTarget(journalDir, {
+  config = {},
+  sessions = [],
+  withTargetAgent = true,
+  withQuery = true,
+} = {}) {
+  resetJournalState()
+  resetNotifyState()
+  const calls = []
+  const events = new Map()
+  const agents = new Map()
+  agents.set('root', { inject: async (message) => { calls.push({ to: 'root', message }) } })
+  if (withTargetAgent) {
+    agents.set('sess-target', { inject: async (message) => { calls.push({ to: 'sess-target', message }) } })
+  }
+  const query = {
+    async filterSessions(filters) {
+      const cwdFilter = filters.find((filter) => filter.kind === 'cwd')
+      if (!cwdFilter) return sessions
+      return sessions.filter((record) => cwdFilter.values.includes(record.header.cwd))
+    },
+    async listSessions() {
+      return sessions
+    },
+  }
+  const services = { agents, sessionTitle: null, sessions: null }
+  if (withQuery) services.sessionQuery = query
+  const ctx = {
+    on(event, handler) {
+      const list = events.get(event) || []
+      list.push(handler)
+      events.set(event, list)
+    },
+    tools: { register() {} },
+    agents,
+    get: (name) => services[name],
+  }
+  apply(ctx, {
+    ...(journalDir ? { journalDir } : {}),
+    targetSessionTitle: 'Проблемы DSH',
+    targetSessionWorkspace: WS,
+    ...config,
+  })
+  return { calls, events, agents, query }
+}
+
+await run('target delivery: no target session -> the notice goes to the root session', async () => {
+  const dir = tmpDir()
+  const local = mountTarget(undefined, { sessions: [sessionRecord('sess-other', OTHER_WS, 'Проблемы DSH')] })
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  await local.events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: 'CommandNotFoundException: pnpm' },
+  )
+  assert(local.calls.length === 1, `one delivery, got ${local.calls.length}`)
+  assert(local.calls[0].to === 'root', `root expected, got ${local.calls[0].to}`)
+  assert(local.calls[0].message.source.summary.length <= 120, 'summary capped')
+  // The report is never lost silently: the registry still records the key.
+  const sent = loadNotifications(path.join(dir, 'dsh-observations')).sent
+  assert(Object.keys(sent).includes('issue:command_missing'), `registry key, got ${Object.keys(sent).join(',')}`)
+})
+
+await run('target delivery: the notice is injected into the dedicated session, not the root', async () => {
+  const dir = tmpDir()
+  const local = mountTarget(undefined, {
+    sessions: [
+      sessionRecord('sess-target', WS, 'Проблемы DSH', 2000),
+      sessionRecord('sess-root', WS, 'Текущая работа', 3000),
+    ],
+  })
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  await local.events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: 'CommandNotFoundException: pnpm' },
+  )
+  assert(local.calls.length === 1, `one delivery, got ${local.calls.length}`)
+  assert(local.calls[0].to === 'sess-target', `target expected, got ${local.calls[0].to}`)
+  assert(local.calls[0].message.content[0].text.includes('command_missing'), 'the report itself arrived')
+  // The batch report of new high problems takes the same route.
+  await local.events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: 'Duplicate agent preset "coder"' },
+  )
+  await local.events.get('agent/turn-stopping')[0]()
+  const reports = local.calls.filter((call) => call.message.source.summary.includes('новых'))
+  assert(reports.length === 1, `one batch report, got ${reports.length}`)
+  assert(reports[0].to === 'sess-target', `batch goes to the target too, got ${reports[0].to}`)
+  assert(!local.calls.some((call) => call.to === 'root'), 'the root session received nothing')
+})
+
+/* -------------------------- titles of sessions that are not loaded (log read) */
+
+/**
+ * Plugin instance whose `sessionQuery` can fold a title from the LOG, like the
+ * real service does: it works for sessions that are not live at all (closed,
+ * archived, or left over from a previous DSH process). `sessions.get` returns
+ * undefined for every id, so nothing can come from a live session object.
+ */
+function mountLogTitles(journalDir, {
+  sessions = [],
+  logTitles = {},
+  readTitle = 'plain',
+  headerTitles = {},
+  throwFor = [],
+} = {}) {
+  resetJournalState()
+  resetNotifyState()
+  const calls = []
+  const events = new Map()
+  const agents = new Map()
+  agents.set('root', { inject: async (message) => { calls.push({ to: 'root', message }) } })
+  agents.set('sess-target', { inject: async (message) => { calls.push({ to: 'sess-target', message }) } })
+  const reads = []
+  const records = sessions.map((record) => ({
+    ...record,
+    header: { ...record.header, ...(headerTitles[record.header.id] ? { title: headerTitles[record.header.id] } : {}) },
+  }))
+  const query = {
+    async filterSessions(filters) {
+      const cwdFilter = filters.find((filter) => filter.kind === 'cwd')
+      if (!cwdFilter) return records
+      return records.filter((record) => cwdFilter.values.includes(record.header.cwd))
+    },
+    async listSessions() {
+      return records
+    },
+    async readTitle(id) {
+      reads.push(id)
+      if (throwFor.includes(id)) throw new Error(`log of ${id} is unreadable`)
+      const value = logTitles[id]
+      if (value === undefined) return undefined
+      if (readTitle === 'object') return { title: { title: value }, source: { kind: 'user' } }
+      if (readTitle === 'snapshot') return { title: { title: value }, messageSeqs: [1], updatedAt: 1 }
+      return { title: value, messageSeqs: [1], updatedAt: 1 }
+    },
+  }
+  const services = {
+    agents,
+    sessionQuery: query,
+    // No live sessions at all: the live `sessionTitle` path cannot help here.
+    sessions: { get: () => undefined },
+    sessionTitle: null,
+  }
+  apply(
+    {
+      on(event, handler) {
+        const list = events.get(event) || []
+        list.push(handler)
+        events.set(event, list)
+      },
+      tools: { register() {} },
+      agents,
+      get: (name) => services[name],
+    },
+    {
+      ...(journalDir ? { journalDir } : {}),
+      targetSessionTitle: 'Проблемы DSH',
+      targetSessionWorkspace: WS,
+    },
+  )
+  return { calls, events, reads }
+}
+
+/** Deliver one real notice through the plugin and report where it landed. */
+async function deliverOnce(local, dir) {
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  await local.events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: 'CommandNotFoundException: pnpm' },
+  )
+  return local.calls.map((call) => call.to)
+}
+
+await run('target title: readTitle resolves a session that is NOT loaded', async () => {
+  const dir = tmpDir()
+  // `header.title` is absent and `sessions.get` returns undefined: the only
+  // place the title exists is the session log.
+  const local = mountLogTitles(undefined, {
+    sessions: [
+      { header: { id: 'sess-target', cwd: WS, createdAt: 2000 }, live: false, persisted: true },
+      { header: { id: 'sess-root', cwd: WS, createdAt: 3000 }, live: false, persisted: true },
+    ],
+    logTitles: { 'sess-target': 'Проблемы DSH', 'sess-root': 'Текущая работа' },
+  })
+  assert((await deliverOnce(local, dir)).join(',') === 'sess-target', 'the closed session is the target')
+  assert(local.reads.includes('sess-target'), 'its title came from readTitle')
+})
+
+await run('target title: a throwing readTitle for one session leaves the others intact', async () => {
+  const dir = tmpDir()
+  const local = mountLogTitles(undefined, {
+    sessions: [
+      { header: { id: 'sess-broken', cwd: WS, createdAt: 9000 }, live: false, persisted: true },
+      { header: { id: 'sess-target', cwd: WS, createdAt: 2000 }, live: false, persisted: true },
+    ],
+    logTitles: { 'sess-target': 'Проблемы DSH' },
+    throwFor: ['sess-broken'],
+  })
+  const sent = await deliverOnce(local, dir)
+  assert(sent.join(',') === 'sess-target', `broken session skipped, delivered to ${sent.join(',')}`)
+  assert(local.reads.includes('sess-broken'), 'the broken one was attempted')
+})
+
+await run('target title: readTitle outranks header.title', async () => {
+  const dir = tmpDir()
+  // The header says one thing, the log (the source of truth) another: the
+  // session whose LOG title matches must win over the one whose header matches.
+  const stale = mountLogTitles(undefined, {
+    sessions: [
+      { header: { id: 'sess-target', cwd: WS, createdAt: 2000 }, live: false, persisted: true },
+      { header: { id: 'sess-other', cwd: WS, createdAt: 3000 }, live: false, persisted: true },
+    ],
+    headerTitles: { 'sess-target': 'Старое имя', 'sess-other': 'Проблемы DSH' },
+    logTitles: { 'sess-target': 'Проблемы DSH', 'sess-other': 'Переименована' },
+  })
+  assert((await deliverOnce(stale, dir)).join(',') === 'sess-target', 'the log wins over a stale header')
+  // And a title that exists only in the header is still usable as a fallback.
+  const headerOnly = mountLogTitles(undefined, {
+    sessions: [{ header: { id: 'sess-target', cwd: WS, createdAt: 2000 }, live: false, persisted: true }],
+    headerTitles: { 'sess-target': 'Проблемы DSH' },
+  })
+  assert((await deliverOnce(headerOnly, tmpDir())).join(',') === 'sess-target', 'header.title is the last resort')
+})
+
+await run('target title: snapshot.title given as an object is understood', async () => {
+  for (const readTitle of ['object', 'snapshot']) {
+    const dir = tmpDir()
+    const local = mountLogTitles(undefined, {
+      sessions: [{ header: { id: 'sess-target', cwd: WS, createdAt: 2000 }, live: false, persisted: true }],
+      logTitles: { 'sess-target': 'Проблемы DSH' },
+      readTitle,
+    })
+    assert((await deliverOnce(local, dir)).join(',') === 'sess-target', `${readTitle}: target found`)
+  }
+})
+
+await run('target resolver: caches the id and re-searches once when the agent is gone', async () => {
+  let lookups = 0
+  let alive = true
+  const resolver = createTargetResolver({
+    title: 'Проблемы DSH',
+    workspace: WS,
+    lookup: async () => {
+      lookups += 1
+      return [sessionRecord('sess-target', WS, 'Проблемы DSH')]
+    },
+    isLive: () => alive,
+  })
+  assert((await resolver.resolve()) === 'sess-target', 'first resolve')
+  assert(lookups === 1, `one lookup, got ${lookups}`)
+  assert((await resolver.resolve()) === 'sess-target', 'cached')
+  assert(lookups === 1, `still one lookup, got ${lookups}`)
+  // The session closed: the cached id is dropped and searched for once more.
+  alive = false
+  assert((await resolver.resolve()) === null, 'dead target -> null')
+  assert(lookups === 2, `one re-search, got ${lookups}`)
+  // Nothing found twice in a row: no third search, the caller falls back.
+  assert((await resolver.resolve()) === null, 'still null')
+  assert(lookups === 2, `no further lookup, got ${lookups}`)
 })
 
 /* ---------------------------------------------------------------- teardown */

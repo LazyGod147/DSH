@@ -14,22 +14,33 @@
  * Every handler is wrapped: a plugin failure must never break a session.
  */
 
-import { classify, excerptOf, oneLine } from './classifier.js'
+import { classify, excerptOf, oneLine, readableExcerpt } from './classifier.js'
 import { dedupeKey, journalPaths, loadIssues, normalizeForDedupe, recordEvent, resolveIssue } from './store.js'
-import { writeSessionReport } from './report.js'
+import { buildOpenSummary, writeSessionReport } from './report.js'
 import {
+  FIX_COMMAND,
   REPEAT_THRESHOLD,
   STUCK_MINUTES,
   STUCK_TOOL_CALLS,
   buildNotice,
   deliverNotice,
+  fixTaskText,
+  highBatchKeys,
+  highIssueKey,
+  isNoiseIssue,
   loadNotifications,
   markNotified,
+  pendingHighIssues,
   saveNotifications,
   shouldNotify,
 } from './notify.js'
+import { DEFAULT_TARGET_TITLE, createTargetResolver, findTargetSession, normalizeWorkspace } from './target.js'
 
 export const name = 'observer'
+
+// Re-exported so tests and other plugins can use the pure choice without a
+// second import path.
+export { DEFAULT_TARGET_TITLE, findTargetSession }
 
 // `workingDirectory` is optional at runtime: when the service is missing the
 // plugin falls back to `session.header.cwd` instead of failing to load.
@@ -275,6 +286,134 @@ export async function cwdForExec(ctx, exec) {
 
 /** Extract an agent name from whatever shape the harness hands over. */
 
+/* -------------------------------------------------------- notice target */
+
+/** The `agents` service of a ctx, or null. */
+function agentServiceOf(ctx) {
+  try {
+    const service = ctx && typeof ctx.get === 'function' ? ctx.get('agents') : ctx && ctx.agents
+    return service && typeof service.get === 'function' ? service : null
+  } catch {
+    return null
+  }
+}
+
+/** The `sessionQuery` service of a ctx, or null. */
+function sessionQueryOf(ctx) {
+  try {
+    const service = ctx && typeof ctx.get === 'function' ? ctx.get('sessionQuery') : ctx && ctx.sessionQuery
+    return service && typeof service === 'object' ? service : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Sessions that could be the notice target, for `createTargetResolver`.
+ *
+ * The workspace filter narrows the corpus first (`filterSessions` with a `cwd`
+ * clause); the title is then matched in JS, because DSH keeps the latest title
+ * as a `session/title` log event, not in the header.
+ *
+ * Title sources, in order of preference:
+ *   1. `sessionQuery.readTitle(id)` (or `readTitleSnapshot(id)`) — the official
+ *      log-backed read, the ONLY source that also works for a session which is
+ *      not loaded into memory (closed, archived, or a previous DSH process);
+ *   2. `sessionTitle.get(liveSession)` — cheap, but live sessions only;
+ *   3. `header.title` — whatever the header happens to carry.
+ *
+ * A log read is expensive, so it is bounded: at most `TARGET_TITLE_READS`
+ * sessions, and only those already matching the wanted workspace. The corpus is
+ * newest-first, so the bound covers the freshest candidates first — and a
+ * duplicate title resolves to the newest session anyway.
+ */
+
+/** Cap on log-backed title reads per lookup. */
+export const TARGET_TITLE_READS = 20
+
+/** Title text out of a snapshot: a string, or an object carrying `title`/`text`. */
+function titleFromSnapshot(snapshot) {
+  if (typeof snapshot === 'string') return snapshot.trim()
+  if (!snapshot || typeof snapshot !== 'object') return ''
+  for (const holder of [snapshot.title, snapshot]) {
+    if (typeof holder === 'string' && holder.trim() !== '') return holder.trim()
+    if (!holder || typeof holder !== 'object') continue
+    for (const field of ['title', 'text']) {
+      const value = holder[field]
+      if (typeof value === 'string' && value.trim() !== '') return value.trim()
+    }
+  }
+  return ''
+}
+
+/**
+ * Log-backed title of one session, or ''. Each read is isolated: one unreadable
+ * session loses only its own title, never the whole list.
+ */
+async function titleFromLog(query, id) {
+  if (typeof query.readTitle === 'function') {
+    try {
+      const found = titleFromSnapshot(await query.readTitle(id))
+      if (found !== '') return found
+    } catch {
+      // Fall through to the snapshot read below.
+    }
+  }
+  if (typeof query.readTitleSnapshot === 'function') {
+    try {
+      return titleFromSnapshot(await query.readTitleSnapshot(id))
+    } catch {
+      return ''
+    }
+  }
+  return ''
+}
+
+/** Title of one session from the live `sessionTitle` service, or ''. */
+function titleFromService(titles, sessions, id) {
+  if (!titles || typeof titles.get !== 'function' || !sessions || typeof sessions.get !== 'function') return ''
+  try {
+    const live = sessions.get(id)
+    return live ? titleFromSnapshot(titles.get(live)) : ''
+  } catch {
+    return ''
+  }
+}
+
+async function listTargetCandidates(ctx, { title, workspace }) {
+  const query = sessionQueryOf(ctx)
+  if (query === null) return null
+  let records = null
+  if (typeof query.filterSessions === 'function') {
+    const filters = workspace ? [{ kind: 'cwd', values: [workspace] }] : []
+    records = await query.filterSessions(filters)
+  } else if (typeof query.listSessions === 'function') {
+    records = await query.listSessions()
+  }
+  if (!Array.isArray(records)) return null
+  const titles = ctx && typeof ctx.get === 'function' ? ctx.get('sessionTitle') : ctx && ctx.sessionTitle
+  const sessions = ctx && typeof ctx.get === 'function' ? ctx.get('sessions') : ctx && ctx.sessions
+  const wantedWorkspace = normalizeWorkspace(workspace)
+  const withTitles = []
+  let reads = 0
+  for (const record of records) {
+    const header = record && record.header ? record.header : record
+    const id = header && typeof header.id === 'string' ? header.id : ''
+    const inWorkspace = wantedWorkspace === '' || normalizeWorkspace(header && header.cwd) === wantedWorkspace
+    // Source 1 (the log) is spent only on in-workspace sessions, within the cap.
+    const mayRead = inWorkspace && id !== '' && reads < TARGET_TITLE_READS
+    let found = mayRead ? await titleFromLog(query, id) : ''
+    if (mayRead) reads += 1
+    // Sources 2 and 3: the live service, then the header itself.
+    if (found === '') found = titleFromService(titles, sessions, id)
+    if (found === '') found = header && typeof header.title === 'string' ? header.title.trim() : ''
+    withTitles.push({ header: { ...header, title: found }, record })
+  }
+  // Sorting by creation time is `findTargetSession`'s job; the query already
+  // returns newest-first, which is the tie-breaker.
+  return withTitles.filter((entry) => entry.header.title !== '')
+}
+
 /** Flatten a tool result into text: strings, text blocks, structured fields. */
 export function resultText(result) {
   if (result == null) return ''
@@ -287,6 +426,23 @@ export function resultText(result) {
     if (typeof result[field] === 'string' && result[field] !== '') parts.push(result[field])
   }
   return parts.join('\n')
+}
+
+/**
+ * Exit status of an exec result, when the harness reports one: `exitCode` on
+ * the result itself or in a nested `meta`/`data`. Null when unknown, so the
+ * classifier falls back to the exit marker in the text.
+ */
+export function exitCodeOf(result) {
+  if (result == null || typeof result !== 'object') return null
+  for (const holder of [result, result.meta, result.data]) {
+    if (!holder || typeof holder !== 'object') continue
+    for (const field of ['exitCode', 'exit_code', 'code']) {
+      const value = holder[field]
+      if (typeof value === 'number' && Number.isFinite(value)) return value
+    }
+  }
+  return null
 }
 
 /** Extract a session id from whatever shape the harness hands over. */
@@ -332,7 +488,12 @@ async function journalDirForCall(ctx, exec, config) {
   return pinnedJournalDir
 }
 
-/** Markdown summary of the aggregate. */
+/**
+ * Markdown digest of the aggregate: header counters, the OPEN issues sorted by
+ * severity and then by count (excerpt + recommendation for each), one line for
+ * the issues filtered as noise, and the call to action. Noise is only marked
+ * here — it is never removed from the journal or from REPORT.md.
+ */
 function buildReport(journalDir, { days, limit }) {
   const paths = journalPaths(journalDir)
   let data
@@ -347,42 +508,11 @@ function buildReport(journalDir, { days, limit }) {
   }
 
   const issues = Array.isArray(data.issues) ? data.issues : []
-  if (issues.length === 0) return `Журнал ${paths.issues} пуст: проблем не зафиксировано.`
-
   const cutoff = days > 0 ? Date.now() - days * 86400000 : 0
   const inWindow = cutoff > 0
     ? issues.filter((issue) => Date.parse(issue.lastSeen || issue.firstSeen || '') >= cutoff)
     : issues
-  const open = inWindow.filter((issue) => issue.status !== 'resolved')
-  const resolved = inWindow.length - open.length
-  const top = open
-    .slice()
-    .sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0))
-    .slice(0, limit)
-
-  const lines = []
-  const scope = days > 0 ? ` за последние ${days} дн.` : ''
-  lines.push(`# Наблюдения DSH${scope}`)
-  lines.push('')
-  lines.push(`Всего проблем: ${inWindow.length}; открыто: ${open.length}; решено: ${resolved}.`)
-  lines.push(`Журнал: ${paths.issues}`)
-  if (top.length === 0) {
-    lines.push('')
-    lines.push('Открытых проблем нет.')
-    return lines.join('\n')
-  }
-  lines.push('')
-  lines.push('| # | count | category | severity | last seen | excerpt |')
-  lines.push('| - | ----- | -------- | -------- | --------- | ------- |')
-  top.forEach((issue, index) => {
-    const cell = (value) => oneLine(value).replace(/\|/g, '\\|').slice(0, 160)
-    lines.push(
-      `| ${index + 1} | ${Number(issue.count) || 0} | ${cell(issue.category)} | ${cell(issue.severity)} | ${cell(issue.lastSeen)} | ${cell(issue.excerpt)} |`,
-    )
-  })
-  lines.push('')
-  lines.push('Ключ проблемы передайте в observer_resolve, чтобы закрыть её.')
-  return lines.join('\n')
+  return buildOpenSummary({ issues: inWindow, limit, journalDir, path: paths.issues })
 }
 
 /* ---------------------------------------------------------------- schemas */
@@ -511,23 +641,76 @@ export function apply(ctx, config = {}) {
   const stuckToolCalls = clampInt(settings.stuckToolCalls, STUCK_TOOL_CALLS, 1, 100000)
   const stuckMinutes = clampInt(settings.stuckMinutes, STUCK_MINUTES, 1, 100000)
   const repeatThreshold = clampInt(settings.repeatThreshold, REPEAT_THRESHOLD, 2, 1000)
+  /** Keys of the high problems seen during the current pass (reported at its end). */
+  let highSeen = []
 
   /**
-   * Announce one notice into the root session chat, at most once per key.
+   * Where notices go: the dedicated session titled `targetSessionTitle` inside
+   * `targetSessionWorkspace` when it exists, the root session otherwise.
+   * `targetSessionTitle: ''` turns the lookup off entirely.
+   */
+  const targetTitle = settings.targetSessionTitle === undefined
+    ? DEFAULT_TARGET_TITLE
+    : oneLine(settings.targetSessionTitle)
+  const targetWorkspace = typeof settings.targetSessionWorkspace === 'string' && settings.targetSessionWorkspace.trim() !== ''
+    ? settings.targetSessionWorkspace.trim()
+    : null
+  const target = targetTitle === ''
+    ? null
+    : createTargetResolver({
+      title: targetTitle,
+      workspace: targetWorkspace,
+      lookup: (query) => listTargetCandidates(ctx, query),
+      isLive: (id) => {
+        const service = agentServiceOf(ctx)
+        // No `agents` service at all: nothing to check, the id stands.
+        return service === null ? true : Boolean(service.get(id))
+      },
+      warn: (reason) => warn('target', new Error(reason)),
+    })
+  /** True once the "no target session, falling back" reason has been printed. */
+  let warnedFallback = false
+
+  /**
+   * Session id a notice is delivered to: the dedicated session when it is
+   * found and live, else the root session. A missing target is announced on
+   * stderr ONCE — a lost report is worse than a noisy log line.
+   */
+  const targetFor = async () => {
+    if (target !== null) {
+      try {
+        const id = await target.resolve()
+        if (id) return id
+      } catch (error) {
+        warn('target', error)
+      }
+      if (!warnedFallback) {
+        warnedFallback = true
+        warn('target', new Error(
+          `сессия «${targetTitle}» недоступна — доклады доставляются в корневую сессию${rootSessionId ? '' : ' (её тоже нет)'}`,
+        ))
+      }
+    }
+    return rootSessionId
+  }
+
+  /**
+   * Announce one notice into the target session chat (the dedicated one when it
+   * is found, else the root session), at most once per key.
    * Never throws: delivery failures only reach stderr.
    */
   const notify = async (journalDir, event) => {
     if (!notifyOn) return false
     try {
       const notice = buildNotice(event)
-      const target = rootOnly ? rootSessionId : (event.sessionId || rootSessionId)
-      if (!target) {
+      const session = rootOnly ? await targetFor() : (event.sessionId || await targetFor())
+      if (!session) {
         warn('notify', new Error(`корневая сессия неизвестна, уведомление ${notice.key} не отправлено`))
         return false
       }
       const registry = journalDir ? loadNotifications(journalDir) : { version: 1, sent: {} }
       if (!shouldNotify(notice.key, registry)) return false
-      const delivered = await deliverNotice(ctx, target, { text: notice.text, summary: notice.summary })
+      const delivered = await deliverNotice(ctx, session, { text: notice.text, summary: notice.summary })
       if (!delivered) return false
       if (journalDir) {
         try {
@@ -535,6 +718,58 @@ export function apply(ctx, config = {}) {
         } catch (error) {
           warn('notify-registry', error)
         }
+      }
+      return true
+    } catch (error) {
+      warn('notify', error)
+      return false
+    }
+  }
+
+  /**
+   * Report NEW high problems as a SINGLE summary message for the whole pass.
+   *
+   * A pass is the stretch of tool calls between two `agent/turn-stopping`
+   * boundaries, so the problems are collected while the pass runs and announced
+   * once at its end: N findings never become N messages. "New" is decided
+   * against `notifications.json` by category plus the normalized excerpt, and
+   * the batch carries its own key, so neither a repeat example nor a second
+   * flush of the same pass can announce anything twice.
+   *
+   * Noise issues (see `isNoiseIssue`) are skipped here and only here: they stay
+   * in the journal and in REPORT.md. Never throws.
+   */
+  const reportHigh = async (journalDir) => {
+    if (!notifyOn) return false
+    try {
+      if (!journalDir) return false
+      const registry = loadNotifications(journalDir)
+      // The journal is the source of truth; the per-pass list only narrows the
+      // window, so a flush that finds nothing new stays silent.
+      const collected = highSeen
+      highSeen = []
+      if (collected.length === 0) return false
+      const wanted = new Set(collected)
+      const fresh = pendingHighIssues(loadIssues(journalDir).issues, registry)
+        .filter((issue) => wanted.has(highIssueKey(issue)))
+      if (fresh.length === 0) return false
+      const session = await targetFor()
+      if (!session) {
+        warn('notify', new Error('корневая сессия неизвестна, сводка по high-проблемам не отправлена'))
+        return false
+      }
+      const notice = buildNotice({ type: 'high', issues: fresh })
+      if (!shouldNotify(notice.key, registry)) return false
+      const delivered = await deliverNotice(ctx, session, { text: notice.text, summary: notice.summary })
+      if (!delivered) return false
+      // Every issue of the batch is marked, so a later pass reports only what
+      // really appeared afterwards.
+      let updated = registry
+      for (const key of highBatchKeys(fresh)) updated = markNotified(updated, key)
+      try {
+        saveNotifications(journalDir, updated)
+      } catch (error) {
+        warn('notify-registry', error)
       }
       return true
     } catch (error) {
@@ -620,8 +855,15 @@ export function apply(ctx, config = {}) {
       const agent = exec && exec.agent ? exec.agent : null
       const sessionId = sessionIdOf(exec, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
       const journalDir = await dirForEvent(exec)
-      const verdict = classify({ toolName, text, isError })
+      // The exit status is the one signal that separates a command that FAILED
+      // from a command that merely PRINTED a word like "FAIL" or "denied".
+      const verdict = classify({ toolName, text, isError, exitCode: exitCodeOf(result) })
       if (verdict !== null) {
+        // One readable line, not a dump: the journal and the report are read by
+        // a human (and by the agent that has to fix the cause).
+        const excerpt = readableExcerpt(text)
+        // Noise stays in the journal but is never announced (see isNoiseIssue).
+        const noise = isNoiseIssue({ category: verdict.category, severity: verdict.severity, excerpt })
         // "Never seen before" is decided BEFORE the event is written, so the
         // notice fires on the very first sighting of a category.
         const known = journalDir
@@ -632,19 +874,25 @@ export function apply(ctx, config = {}) {
           severity: verdict.severity,
           tool: toolName,
           agent: agentNameOf(agent),
-          excerpt: excerptOf(text),
+          excerpt,
           sessionId,
           source: 'auto',
         })
-        // A category never seen in the journal before is worth one chat notice.
-        if (!known) {
+        // A category never seen in the journal before is worth one chat notice
+        // — unless what was seen is noise.
+        if (!known && !noise) {
           await notify(journalDir, {
             type: 'issue',
             category: verdict.category,
             severity: verdict.severity,
             tool: toolName,
-            excerpt: excerptOf(text),
+            excerpt,
           })
+        }
+        // One summary report for every new high problem of this pass.
+        if (verdict.severity === 'high' && !noise) {
+          const key = highIssueKey({ category: verdict.category, excerpt })
+          if (!highSeen.includes(key)) highSeen.push(key)
         }
       }
       // Stuck accounting counts every call, failing or not.
@@ -727,6 +975,13 @@ export function apply(ctx, config = {}) {
       }
     }))
 
+    /* ---- end of a pass: one summary report for its new high problems ---- */
+    ctx.on('agent/turn-stopping', () => guard('turn-stopping', async () => {
+      // Awaited by the harness right before a turn closes: the single point
+      // where "several findings of one pass" become one chat message.
+      await reportHigh(pinnedJournalDir)
+    }))
+
     /* ---- end of session: build the cumulative report (awaited hook) ---- */
     ctx.on('session/flush', async (payload) => {
       try {
@@ -753,12 +1008,12 @@ export function apply(ctx, config = {}) {
   ctx.tools.register({
     name: 'observer_report',
     description:
-      'Markdown summary of the local failure journal: total/open/resolved issues and the top-N by repeat count, with category, severity and last example.',
+      'Digest of the local failure journal: total/open/resolved counters, the OPEN issues by severity then count (excerpt + recommendation each), the count of issues hidden as noise, and the "Почини" hint.',
     parameters: {
       type: 'object',
       properties: {
         days: { type: 'integer', description: 'Only issues seen in the last N days (default 7, 0 = all).' },
-        limit: { type: 'integer', description: 'How many top issues to list (default 10, max 50).' },
+        limit: { type: 'integer', description: 'How many open issues to list (default 10, max 50).' },
       },
     },
     output: outputSchema({
@@ -867,4 +1122,48 @@ export function apply(ctx, config = {}) {
     },
   })
 
+  registerFixCommand(ctx, settings)
+}
+
+/**
+ * Register the `/fix` slash command when the composition provides a command
+ * registry. The handler fixes nothing itself: it returns the short task text
+ * the agent then works through (report → fix one by one → observer_resolve).
+ * A missing `ctx.commands` (or a registry that rejects the name) is not an
+ * error: the phrase «Почини» in chat keeps working through the agent itself.
+ */
+export function registerFixCommand(ctx, settings = {}) {
+  try {
+    const registry = ctx && typeof ctx.get === 'function' ? ctx.get('commands') : ctx && ctx.commands
+    if (!registry || typeof registry.register !== 'function') return false
+    registry.register({
+      name: FIX_COMMAND,
+      description: 'Исправить открытые проблемы из журнала наблюдателя DSH (сводка → по одной → observer_resolve)',
+      input: { hint: '[категория или ключ, необязательно]' },
+      handler: (invocation) => {
+        try {
+          const journalDir = resolveJournalDir({}, settings)
+          let open = 0
+          if (journalDir) {
+            try {
+              open = loadIssues(journalDir).issues.filter((issue) => issue && issue.status !== 'resolved').length
+            } catch {
+              open = 0
+            }
+          }
+          const extra = oneLine(invocation && invocation.rawInput)
+          const text = fixTaskText({ open, journalDir }) + (extra !== '' ? `\nУточнение пользователя: ${extra}` : '')
+          return { kind: 'success', text }
+        } catch (error) {
+          warn('command', error)
+          return { kind: 'error', text: `Наблюдатель: не удалось подготовить задание (${error && error.message ? error.message : String(error)}).` }
+        }
+      },
+    })
+    return true
+  } catch (error) {
+    // No command plane, duplicate name, invalid definition — the session lives on.
+    warn('command', error)
+    return false
+  }
 }

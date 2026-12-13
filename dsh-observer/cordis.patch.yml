@@ -7,6 +7,13 @@
           notify: true
           # Send notices into the root session only (the one the user watches).
           notifyRootOnly: true
+          # Notices go into this dedicated session of the workspace below, not
+          # into the session the user is working in. Title is compared ignoring
+          # case and extra spaces; '' turns the lookup off (root session only).
+          targetSessionTitle: 'Проблемы DSH'
+          # Workspace the target session must belong to. Leave empty to search
+          # every workspace, omit the whole field to use the current workspace.
+          targetSessionWorkspace: 'C:/Users/Никита/Documents/deepseek-harness/default-workspace'
           # Stuck detector: more than N tool calls in one session.
           stuckToolCalls: 60
           # Stuck detector: more than N minutes since the first tool call.
