@@ -2,7 +2,9 @@
   {
     "id": "run-script-esm-require",
     "match": "require is not defined in ES module scope",
-    "tools": ["run_script"],
+    "tools": [
+      "run_script"
+    ],
     "category": "command_failed",
     "symptom": "run_script падает с ReferenceError: require is not defined in ES module scope — код исполняется как ESM, а в нём использован require(...).",
     "solution": "Не использовать require в run_script: код исполняется как ES-модуль, поэтому пиши import ... from '...' или динамический await import('...') (для встроенных модулей — await import('node:fs')).",
@@ -22,7 +24,9 @@
   {
     "id": "wait-agent-timed-out-is-normal",
     "match": "timedOut\"?\\s*:\\s*true",
-    "tools": ["wait_agent"],
+    "tools": [
+      "wait_agent"
+    ],
     "category": "subagent_stall",
     "symptom": "wait_agent возвращает {\"timedOut\":true} — это штатный ответ ожидания, а не залипание субагента.",
     "solution": "Не считать {\"timedOut\":true} зависанием: это нормальный ответ опроса. Продолжай работу и забери результат через job_output; признак реального сбоя — isError или текст о том, что субагент не завершился.",
@@ -32,7 +36,9 @@
   {
     "id": "wait-agent-timeout-over-limit",
     "match": "превышает лимит \\d+ мс для wait_agent",
-    "tools": ["wait_agent"],
+    "tools": [
+      "wait_agent"
+    ],
     "category": "tool_error",
     "symptom": "wait_agent отклоняет аргумент: запрошенное время ожидания больше лимита инструмента (300000 мс против 60000 мс).",
     "solution": "Запрашивать у wait_agent timeout не больше его лимита (60000 мс) и повторять опрос вместо одного длинного ожидания.",
@@ -52,7 +58,9 @@
   {
     "id": "script-uncaught-exception",
     "match": "triggerUncaughtException",
-    "tools": ["run_script"],
+    "tools": [
+      "run_script"
+    ],
     "category": "config_error",
     "symptom": "Скрипт run_script падает с необработанным исключением — ошибка в самом коде скрипта, а не в конфигурации плагина.",
     "solution": "Читать первый кадр стека triggerUncaughtException и править сам скрипт (типы аргументов, импорты, пути); не искать причину в cordis.patch.yml.",
@@ -62,11 +70,25 @@
   {
     "id": "read-image-model-has-no-vision",
     "match": "as an image: model [\"']?[^\"'\\n]*[\"']? does(?:n't| not) support|model [\"'][^\"'\\n]+[\"'] does(?:n't| not) support (?:image|vision)",
-    "tools": ["read_image"],
+    "tools": [
+      "read_image"
+    ],
     "category": "tool_error",
     "symptom": "read_image не может прочитать валидный PNG/JPEG: файл в порядке, но назначенная модель не поддерживает изображения (например deepseek/deepseek-v4-pro).",
     "solution": "Делегировать разбор картинки в delegate_designer (он на vision-модели gemini-flash). Не менять модель основной сессии ради картинки и не просить пользователя переключать модель; проверив файл, не повторять read_image на той же модели.",
     "confirmedAt": "2026-12-13",
     "source": "session-075903b6"
+  },
+  {
+    "id": "pnpm-add-needs-full-access",
+    "match": "ERR_SQLITE_ERROR|unable to open database file",
+    "tools": [
+      "pwsh"
+    ],
+    "category": "command_failed",
+    "symptom": "pnpm add в профиль DSH падает с ERR_SQLITE_ERROR / unable to open database file: pnpm 11 создаёт SQLite-индекс хранилища в ~/.dsh, вне рабочей области.",
+    "solution": "Повторить установку пакета в профиль с расширением прав (sandbox_permissions: danger-full-access) — из-под песочницы pnpm не может открыть store-БД. После установки не забыть добавить имя пакета в dsh.profile.bundles в ~/.dsh/profiles/desktop/package.json, иначе DSH его не загрузит.",
+    "confirmedAt": "2026-12-13",
+    "source": "session-b642a578"
   }
 ]

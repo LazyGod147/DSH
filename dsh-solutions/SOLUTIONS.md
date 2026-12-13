@@ -16,6 +16,7 @@
 | `WRITE BLOCKED` / `file access denied under ...` / «отказано в доступе по пути» | любой | Путь вне рабочей области: писать внутри неё или заранее менять политику файлов; тот же путь после отказа не повторять. |
 | `triggerUncaughtException` в `run_script` | `run_script` | Ошибка в самом скрипте: смотреть первый кадр стека и править код, а не конфигурацию плагина. |
 | `read_image`: `model "…" does not support images` | `read_image` | Файл валиден, но у модели нет vision (например `deepseek/deepseek-v4-pro`). Делегировать картинку в `delegate_designer` (gemini-flash); модель сессии не менять. |
+| `pnpm add` в профиль: `ERR_SQLITE_ERROR`, `unable to open database file` | `pwsh` | Повторить установку с `danger-full-access`: pnpm 11 создаёт store-БД в `~/.dsh` вне рабочей области. После установки добавить пакет в `dsh.profile.bundles` профиля, иначе не загрузится. |
 
 ## Как пополнить
 
