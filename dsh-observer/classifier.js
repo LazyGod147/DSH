@@ -82,7 +82,12 @@ const RULES = [
     category: 'command_missing',
     severity: 'medium',
     reason: 'command or cmdlet does not exist',
-    match: /commandnotfoundexception|не распознано как имя командлета|is not recognized as|command not found|(?:no such file or directory)[^\n]*\b(?:exe|cmd|bat|ps1|sh|bin|команд)/,
+    // The last alternative is the ENOENT form, and it used to be a trap: a
+    // bare `\b(?:sh|exe|cmd)` matched the "sh" of a path ("dsh-observations")
+    // and the "exe" of a stack frame ("process/execution:451"), so a crashed
+    // node script read as a missing command. The file name now has to END in a
+    // script/binary extension.
+    match: /commandnotfoundexception|не распознано как имя командлета|is not recognized as|command not found|(?:no such file or directory)[^\n]*\.(?:exe|cmd|bat|ps1|sh|bin|vbs)\b|(?:no such file or directory)[^\n]*(?:команд|command)/,
   },
   {
     category: 'config_error',
@@ -108,12 +113,34 @@ const RULES = [
     severity: 'medium',
     reason: 'a wait/delegation call did not finish',
     toolCheck: isDelegationTool,
-    // The value matters: wait_agent answers `{"timedOut":true}` on a timeout and
-    // `{"timedOut":false}` on a clean wait, so requiring `true` is what keeps a
-    // normal wait from being reported as a stall.
-    match: /"?timed[ _]?out"?\s*[:=]\s*true\b|timed out|timed_out|timeout expired|not finished|still running|всё ещё работает|перезапуск|restarted|did not complete/,
+    // A clean wait result (`{"timedOut":true}`) is the NORMAL answer of
+    // wait_agent: the lead is expected to poll a sub-agent, and the timeout only
+    // means "no news yet". Such a payload is dropped before matching (see
+    // isBareWaitResult), and a stall is reported only on real evidence: the
+    // harness flagged the call, or the text says the sub-agent is stuck.
+    match: /timed out|timed_out|timeout expired|not finished|still running|всё ещё работает|перезапуск|restarted|did not complete|didn't complete|did not finish|не завершил|не сделал|остановлен до завершения|stopped before|gave up/,
+    // Flagged by the harness: any wait/delegation result is a failure then.
+    anyWhenError: true,
   },
 ]
+
+/**
+ * A bare wait result: the whole text is one object whose only meaningful key is
+ * `timedOut` (`{"timedOut":true}`, `{"timedOut": false, "status": "running"}`).
+ * That is a poll answer, not a stall report.
+ */
+function isBareWaitResult(text) {
+  const value = String(text == null ? '' : text).trim()
+  if (!value.startsWith('{') || !value.endsWith('}')) return false
+  if (!/"?timed[ _]?out"?\s*:/i.test(value)) return false
+  // Only the flag on its own, or the flag plus a status, is a poll. Anything
+  // that says more ("note": "still running", a message, an error) is a report.
+  const rest = value
+    .replace(/"?timed[ _]?out"?\s*:\s*(?:true|false)/gi, '')
+    .replace(/"?status"?\s*:\s*"[^"]*"/gi, '')
+    .replace(/[{}\s,]/g, '')
+  return rest === ''
+}
 
 /** Non-zero exit code marker. */
 const NONZERO_EXIT = /\bexit code[:= ]*-?[1-9]|\bexited with code[:= ]*-?[1-9]|\bexit status[:= ]*-?[1-9]|\[exit code: [1-9]/
@@ -229,6 +256,28 @@ function looksLikeHeaderRow(line) {
 /** A "=== title ===" banner that only announces a section of a dump. */
 const SECTION_BANNER = /^\s*===.*===\s*$/
 
+/**
+ * A line that reports success: a test harness line ("PASS target: ...", "ok 12
+ * ...", "> PASS"), or a summary that counts zero problems. Such a line is never
+ * the example of a failure, even when it contains the word "error" inside a
+ * negation ("no match is a plain null, not an error").
+ */
+const SUCCESS_LINE = /^\s*(?:>+\s*)?(?:PASS|ok|✔|√)\b|^\s*\d+\s+(?:passed|ok)\b|\b0\s+(?:errors?|failed|failures|проблем|ошибок)\b/i
+
+/** "error" said in a negation: the line mentions the word, not a failure. */
+const NEGATED_ERROR = /\b(?:not|no|without)\s+an?\s+error\b|\bno\s+errors?\b|\bzero\s+errors?\b|\b0\s+errors?\b|не\s+ошибк|без\s+ошибок/i
+
+/** Does this line carry a real error signature (and not a negated one)? */
+function looksLikeErrorLine(line) {
+  if (SUCCESS_LINE.test(line)) return false
+  if (NEGATED_ERROR.test(line)) {
+    // Only the negation is neutral: a line that also states a hard failure
+    // ("no such file or directory: not an error? error: EPERM") stays an error.
+    return /traceback|exception|commandnotfound|не распознано|отказано|eperm|eacces|errno|enoent/i.test(line)
+  }
+  return ERROR_SIGNATURE.test(line)
+}
+
 /** Cut at the last word boundary so the excerpt never ends mid-word. */
 function cutAtWord(line, limit) {
   if (line.length <= limit) return line
@@ -260,12 +309,14 @@ export function readableExcerpt(text, limit = READABLE_LIMIT) {
     .filter((line) => line !== '')
     .filter((line) => !SEPARATOR_LINE.test(line) && !looksLikeHeaderRow(line))
   if (lines.length === 0) return cutAtWord(oneLine(raw), limit)
-  // Prefer the first line that looks like an error; else the first real line.
+  // Prefer the first line that looks like an error; else the first real line
+  // that is not a success line; else whatever is left.
   // A section banner ("=== title ===") only announces a dump, so it is used
   // solely when nothing else is left to show.
   const content = lines.filter((line) => !SECTION_BANNER.test(line))
   const pool = content.length > 0 ? content : lines
-  const informative = pool.find((line) => ERROR_SIGNATURE.test(line)) || pool[0]
+  const failures = pool.filter((line) => !SUCCESS_LINE.test(line))
+  const informative = pool.find((line) => looksLikeErrorLine(line)) || failures[0] || pool[0]
   return cutAtWord(oneLine(informative), limit)
 }
 
@@ -377,7 +428,14 @@ export function classify(input) {
     // all a closerouter_* tool may report; exec tools take every rule.
     if (!isExec && !(isDelegation && isStallRule(rule)) && !(isBilling && rule.category === 'budget')) continue
     if (!toolMatches(rule, toolName)) continue
-    if (!rule.match.test(haystack)) continue
+    // A rule may accept any text once the harness flagged the call itself; a
+    // flagged wait/delegation call is a stall whatever its payload says.
+    const flagged = isError && rule.anyWhenError === true
+    if (!flagged) {
+      // A clean poll answer of a wait tool is not a stall, however it is spelled.
+      if (isStallRule(rule) && !isExec && isBareWaitResult(original)) continue
+      if (!rule.match.test(haystack)) continue
+    }
     // An exec result is a failure on evidence. Without a non-zero exit, only a
     // bare banner at the START of the text still counts: a document that merely
     // quotes "access denied" or "command not found" is a printed log.

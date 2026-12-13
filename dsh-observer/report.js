@@ -14,7 +14,7 @@
  * gate is what keeps "похоже исправлено" from being claimed too early.
  */
 
-import { loadIssues } from './store.js'
+import { loadIssues, resolveIssueByKey } from './store.js'
 import { RECOMMENDATIONS, oneLine } from './classifier.js'
 import { FIX_TRIGGER, isNoiseIssue } from './notify.js'
 
@@ -253,6 +253,34 @@ function unique(list) {
   const out = []
   for (const value of list) if (value && !out.includes(value)) out.push(value)
   return out
+}
+
+/**
+ * Copy an automatic resolution back into `issues.json`, which is the file the
+ * digest and the report count open/resolved by. Without this the registry said
+ * "resolved" while the aggregate stayed `open` forever, so "решено" was always 0.
+ * Idempotent and silent on a missing aggregate: the caller only needs the file
+ * to agree, never an exception.
+ *
+ * @param {string} journalDir journal directory
+ * @param {object[]} resolvedNow items resolved by this flush
+ * @param {string} now resolution timestamp
+ * @returns {number} how many rows actually changed
+ */
+export function syncResolvedIssues(journalDir, resolvedNow, now) {
+  const list = Array.isArray(resolvedNow) ? resolvedNow : []
+  let changed = 0
+  for (const item of list) {
+    const key = item && typeof item.key === 'string' ? item.key : ''
+    if (key === '') continue
+    try {
+      const out = resolveIssueByKey(journalDir, key, { reason: 'auto: quiet run', at: now })
+      if (out && out.changed) changed += 1
+    } catch {
+      // A broken aggregate must never break the report itself.
+    }
+  }
+  return changed
 }
 
 /**
@@ -617,6 +645,9 @@ export function writeSessionReport(journalDir, { sessionId = null, cwd = null, n
     sessionId,
     now,
   })
+  // The registry is only a view: the aggregate is the source of truth for the
+  // counters, so an automatic resolution has to land in issues.json as well.
+  syncResolvedIssues(journalDir, merged.resolved, now)
   const text = renderReport({ sessionId, cwd, merged, now, journalDir })
   saveRecommendations(journalDir, merged.registry)
 

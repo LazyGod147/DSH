@@ -180,19 +180,67 @@ export function recordEvent(journalDir, event) {
 
 /**
  * Mark one issue resolved.
- * @returns {{ ok: boolean, issue?: object, error?: string }}
+ *
+ * Two callers, one file: the manual `observer_resolve` tool (a key prefix is
+ * accepted, the caller asked for it) and the automatic quiet-run resolution in
+ * report.js (an exact key, plus `reason`/`at`). Both are idempotent: resolving
+ * an already resolved issue only refreshes its timestamps.
+ *
+ * @param {string} journalDir journal directory
+ * @param {string} key issue key (exact, or a unique prefix for the manual tool)
+ * @param {{ reason?: string, at?: string }} [options] automatic-resolution marker
+ * @returns {{ ok: boolean, issue?: object, error?: string, changed?: boolean }}
  */
-export function resolveIssue(journalDir, key) {
+export function resolveIssue(journalDir, key, options = {}) {
   const wanted = typeof key === 'string' ? key.trim() : ''
   if (wanted === '') return { ok: false, error: 'key is required' }
   const data = loadIssues(journalDir)
   const issue = data.issues.find((item) => item && (item.key === wanted || item.key.startsWith(wanted)))
   if (!issue) return { ok: false, error: `issue not found: ${wanted}` }
+  const at = typeof options.at === 'string' && options.at !== '' ? options.at : new Date().toISOString()
+  const reason = typeof options.reason === 'string' && options.reason !== '' ? options.reason : null
+  const already = issue.status === 'resolved'
+  // Idempotent: a second call for the same key keeps the first resolution time
+  // and only records the newer reason, so a replayed report cannot move history.
+  if (already) {
+    if (reason !== null) issue.resolvedReason = reason
+    return { ok: true, issue, changed: false }
+  }
   issue.status = 'resolved'
-  issue.resolvedAt = new Date().toISOString()
+  issue.resolvedAt = at
+  if (reason !== null) issue.resolvedReason = reason
   const paths = journalPaths(journalDir)
   writeIssues(paths, data)
-  return { ok: true, issue }
+  return { ok: true, issue, changed: true }
+}
+
+/**
+ * Resolve one issue of the aggregate by its exact key — the automatic path used
+ * by the report when a problem has been quiet long enough. Never throws: a
+ * missing `issues.json` or an unknown key just means there is nothing to sync.
+ *
+ * @param {string} journalDir journal directory
+ * @param {string} key exact `dedupeKey` of the issue
+ * @param {{ reason?: string, at?: string }} [options]
+ * @returns {{ ok: boolean, issue?: object, error?: string, changed?: boolean }}
+ */
+export function resolveIssueByKey(journalDir, key, options = {}) {
+  const wanted = typeof key === 'string' ? key.trim() : ''
+  if (wanted === '') return { ok: false, error: 'key is required' }
+  let data
+  try {
+    data = loadIssues(journalDir)
+  } catch {
+    return { ok: false, error: `cannot read issues: ${wanted}` }
+  }
+  if (!Array.isArray(data.issues) || !data.issues.some((item) => item && item.key === wanted)) {
+    return { ok: false, error: `issue not found: ${wanted}` }
+  }
+  try {
+    return resolveIssue(journalDir, wanted, { ...options, exact: true })
+  } catch (error) {
+    return { ok: false, error: error && error.message ? error.message : String(error) }
+  }
 }
 
 export { ISSUES_FILE, JOURNAL_FILE, JOURNAL_ROTATED, MAX_SESSIONS }

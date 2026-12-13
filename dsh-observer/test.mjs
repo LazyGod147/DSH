@@ -49,6 +49,8 @@ import {
   loadIssues,
   normalizeForDedupe,
   recordEvent,
+  resolveIssue,
+  resolveIssueByKey,
 } from './store.js'
 import {
   RESOLVE_AFTER_HOURS,
@@ -58,6 +60,7 @@ import {
   mergeRecommendations,
   renderReport,
   reportPaths,
+  sortOpenIssues,
   writeSessionReport,
 } from './report.js'
 
@@ -501,18 +504,19 @@ await run('regression: budget words outside closerouter_* are ignored', () => {
   assert(classify({ toolName: 'closerouter_models', text: 'balance 12.40 USD', isError: false }) === null, 'balance is not a trigger')
 })
 
-await run('regression: wait_agent timedOut must be true, not merely present', () => {
-  // wait_agent answers `{"timedOut":true}` on a timeout and `{"timedOut":false}`
-  // on a clean wait. Only the true value is a stall: matching the bare key would
-  // report every successful wait as a stall.
-  const stall = classify({ toolName: 'wait_agent', text: '{"timedOut":true}', isError: false })
-  assert(stall !== null && stall.category === 'subagent_stall', `timedOut:true must be a stall, got ${stall && stall.category}`)
+await run('regression: a clean wait_agent poll answer is not a stall', () => {
+  // wait_agent answers `{"timedOut":true}` when its timeout expired — that is a
+  // NORMAL poll result (the lead is expected to poll a sub-agent), not evidence
+  // that anything is stuck. The real stall evidence is `isError`, a text saying
+  // the sub-agent did not finish, or an observer_log report.
+  const poll = classify({ toolName: 'wait_agent', text: '{"timedOut":true}', isError: false })
+  assert(poll === null, `timedOut:true is a plain poll, got ${poll && poll.category}`)
 
   const clean = classify({ toolName: 'wait_agent', text: '{"timedOut":false}', isError: false })
   assert(clean === null, `timedOut:false is a clean wait, got ${clean && clean.category}`)
 
   const spaced = classify({ toolName: 'wait_agent', text: '{"timedOut": true}', isError: false })
-  assert(spaced !== null && spaced.category === 'subagent_stall', 'spaced json form is a stall')
+  assert(spaced === null, `spaced json form is a poll too, got ${spaced && spaced.category}`)
 
   const stillRunning = classify({ toolName: 'wait_agent', text: '{"timedOut":false,"note":"still running"}', isError: false })
   assert(stillRunning !== null && stillRunning.category === 'subagent_stall', 'still running is a stall')
@@ -520,7 +524,10 @@ await run('regression: wait_agent timedOut must be true, not merely present', ()
 
 await run('regression: job waits are watched, plain job output is not', () => {
   const stalled = classify({ toolName: 'job_output', text: '{"timedOut":true}', isError: false })
-  assert(stalled !== null && stalled.category === 'subagent_stall', `job wait timeout is a stall, got ${stalled && stalled.category}`)
+  assert(stalled === null, `a job poll answer is not a stall, got ${stalled && stalled.category}`)
+
+  const flagged = classify({ toolName: 'job_output', text: '{"timedOut":true}', isError: true })
+  assert(flagged !== null && flagged.category === 'subagent_stall', `a flagged job wait is a stall, got ${flagged && flagged.category}`)
 
   const running = classify({ toolName: 'job_output', text: '[status: running]\n(no new output)', isError: false })
   assert(running === null, `normal job polling is not a failure, got ${running && running.category}`)
@@ -2100,6 +2107,117 @@ await run('target resolver: caches the id and re-searches once when the agent is
   // Nothing found twice in a row: no third search, the caller falls back.
   assert((await resolver.resolve()) === null, 'still null')
   assert(lookups === 2, `no further lookup, got ${lookups}`)
+})
+
+/* -------------------------------------- journal regressions (live incidents) */
+
+await run('stall: a plain wait_agent poll answer is not a stall, real evidence is', () => {
+  // The live journal carried 5 false `subagent_stall` events whose whole text
+  // was `{"timedOut":true}`: the normal answer of a polling lead.
+  assert(classify({ toolName: 'wait_agent', text: '{"timedOut":true}' }) === null, 'timedOut:true is a poll')
+  const still = classify({ toolName: 'wait_agent', text: 'still running' })
+  assert(still !== null && still.category === 'subagent_stall', `still running, got ${still && still.category}`)
+  const flagged = classify({ toolName: 'wait_agent', text: '{"timedOut":true}', isError: true })
+  assert(flagged !== null && flagged.category === 'subagent_stall', `isError is a stall, got ${flagged && flagged.category}`)
+  // The agent_reported form of a real stall must keep working.
+  const reported = classify({ toolName: 'wait_agent', text: 'Субагент guard-tuning был остановлен до завершения, не сделав работу' })
+  assert(reported !== null && reported.category === 'subagent_stall', `reported stall, got ${reported && reported.category}`)
+})
+
+await run('excerpt: a "PASS ... not an error" line never hides the real error below', () => {
+  const text = [
+    '=== tests ===',
+    'PASS target: no match is a plain null, not an error',
+    'PASS report: 0 errors in the digest',
+    'ok 12 target resolver',
+    "Error: ENOENT: no such file or directory, open 'C:\\ws\\issues.json'",
+  ].join('\n')
+  const out = readableExcerpt(text)
+  assert(!out.startsWith('PASS'), `PASS line chosen: ${out}`)
+  assert(out.includes('ENOENT') || out.includes('no such file'), `the real error wins: ${out}`)
+  // Nothing but success lines: the first non-PASS line is shown, not a PASS one.
+  const clean = readableExcerpt('PASS a\nPASS b\n=== summary ===\n130 passed, 0 failed')
+  assert(!clean.startsWith('PASS'), `no PASS fallback: ${clean}`)
+})
+
+await run('command_missing: a crashed node script is not a missing command', () => {
+  // The exact output of the live incident: a combined test run plus a crashed
+  // node script. `no such file or directory ... \b(?:sh|exe)` used to match the
+  // "sh" of "dsh-observations" and the "exe" of "process/execution:451".
+  const text = [
+    '=== tests ===',
+    'PASS target: no match is a plain null, not an error',
+    '130 passed, 0 failed',
+    '[stderr]',
+    "Error: ENOENT: no such file or directory, open 'C:\\ws\\UsersНикитаDocumentsdeepseek-harnessdefault-workspace\\dsh-observations\\issues.json'",
+    '    at Object.readFileSync (node:fs:439:20)',
+    '    at [eval]:1:167',
+    '    at runScriptInThisContext (node:internal/process/execution:451:12)',
+    '[exit code: 1]',
+  ].join('\n')
+  const verdict = classify({ toolName: 'pwsh', text, isError: false })
+  assert(verdict === null || verdict.category !== 'command_missing', `no command_missing, got ${verdict && verdict.category}`)
+  // A real missing command is still recognised, in both spellings.
+  const real = classify({ toolName: 'pwsh', text: "Error: ENOENT: no such file or directory, open 'C:\\tools\\pnpm.exe'", isError: true })
+  assert(real !== null && real.category === 'command_missing', `real missing exe, got ${real && real.category}`)
+  const shell = classify({ toolName: 'pwsh', text: "Error: no such file or directory, open 'C:\\tools\\run.sh'", isError: true })
+  assert(shell !== null && shell.category === 'command_missing', `real missing script, got ${shell && shell.category}`)
+})
+
+await run('report: automatic resolution is written back to issues.json', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  const denial = ['pwsh', '[sandbox: file access denied under workspace-write mode]']
+  const missing = ['pwsh', 'CommandNotFoundException']
+  const journalDir = path.join(dir, 'dsh-observations')
+  await runSession(local, { id: 'sess-a', cwd: dir, ts: '2026-01-01T00:00:00.000Z', events: [denial] })
+  // The denied problem goes quiet; the command_missing one keeps appearing, so
+  // the aggregate stays non-empty and the session counters keep moving.
+  for (const [id, ts] of [['sess-b', '2026-01-02T00:00:00.000Z'], ['sess-c', '2026-01-02T00:30:00.000Z'], ['sess-d', '2026-01-02T01:00:00.000Z'], ['sess-e', '2026-01-02T02:00:00.000Z']]) {
+    await runSession(local, { id, cwd: dir, ts, events: [missing] })
+  }
+  const registry = loadRecommendations(journalDir)
+  const key = Object.keys(registry.items).find((entry) => registry.items[entry].category === 'sandbox_denied')
+  assert(registry.items[key].status === 'resolved', `registry resolved, got ${registry.items[key].status}`)
+  const issues = loadIssues(journalDir).issues
+  const row = issues.find((issue) => issue.key === key)
+  assert(row && row.status === 'resolved', `issues.json row resolved, got ${row && row.status}`)
+  assert(typeof row.resolvedAt === 'string' && row.resolvedAt !== '', 'resolvedAt written to issues.json')
+  assert(typeof row.resolvedReason === 'string' && row.resolvedReason.includes('auto'), `auto reason, got ${row && row.resolvedReason}`)
+  // The counters the digest reads now agree with the registry.
+  const open = sortOpenIssues(issues)
+  assert(open.every((issue) => issue.category !== 'sandbox_denied'), 'the denied row is no longer open')
+  assert(open.some((issue) => issue.category === 'command_missing'), 'the live problem is still open')
+  // Idempotent: a replayed flush neither duplicates rows nor rewrites history.
+  const before = fs.readFileSync(journalPaths(journalDir).issues, 'utf8')
+  const resolvedAt = row.resolvedAt
+  writeSessionReport(journalDir, { sessionId: 'sess-e', cwd: dir, now: '2026-01-02T02:00:00.000Z' })
+  const after = loadIssues(journalDir).issues
+  assert(after.length === issues.length, 'no duplicate rows')
+  assert(after.find((issue) => issue.key === key).resolvedAt === resolvedAt, 'resolvedAt kept')
+  assert(before === fs.readFileSync(journalPaths(journalDir).issues, 'utf8'), 'a replayed flush changes nothing')
+})
+
+await run('store: resolveIssueByKey tolerates a missing aggregate and repeats safely', () => {
+  const dir = tmpDir()
+  // No issues.json at all: nothing to sync, no exception.
+  const absent = resolveIssueByKey(path.join(dir, 'dsh-observations'), 'deadbeef')
+  assert(absent.ok === false && /not found/.test(absent.error), `missing aggregate: ${absent.error}`)
+  const journalDir = path.join(dir, 'dsh-observations')
+  recordEvent(journalDir, { category: 'command_missing', severity: 'medium', tool: 'pwsh', excerpt: 'CommandNotFoundException: pnpm' })
+  const key = loadIssues(journalDir).issues[0].key
+  const first = resolveIssueByKey(journalDir, key, { reason: 'auto: quiet run', at: '2026-01-02T00:00:00.000Z' })
+  assert(first.ok && first.changed, 'first call resolves')
+  const second = resolveIssueByKey(journalDir, key, { reason: 'auto: quiet run', at: '2026-01-03T00:00:00.000Z' })
+  assert(second.ok && second.changed === false, 'second call is a no-op')
+  const rows = loadIssues(journalDir).issues
+  assert(rows.length === 1, `one row, got ${rows.length}`)
+  assert(rows[0].status === 'resolved' && rows[0].resolvedAt === '2026-01-02T00:00:00.000Z', 'history kept')
+  // The manual tool keeps working: exact key, prefix, unknown key.
+  const manual = resolveIssue(journalDir, key.slice(0, 12))
+  assert(manual.ok === true, 'manual resolve by prefix still works')
+  const unknown = resolveIssue(journalDir, 'nope')
+  assert(unknown.ok === false && /not found/.test(unknown.error), 'unknown key reports an error')
 })
 
 /* ---------------------------------------------------------------- teardown */
