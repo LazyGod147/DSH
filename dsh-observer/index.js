@@ -3,17 +3,26 @@
  *
  * The plugin does no work of its own: it only listens on harness events
  * (`tools/result`, `agent/error`, `agent/request-error`, `session/created`,
- * `agent/created`) plus one waterfall (`tools/pre-execute`, used solely to learn
- * the session cwd) and appends classified entries to `<cwd>/dsh-observations`.
+ * `agent/created`, `session/flush`) plus one waterfall (`tools/pre-execute`) and
+ * appends classified entries to `<cwd>/dsh-observations`.
+ *
+ * The session cwd comes from the Session object, never from `exec.cwd`: the
+ * `ToolExecution` contract has no `cwd` field, which is why an earlier version
+ * never bound a journal directory at all. Order of resolution: the
+ * `workingDirectory` service, then `exec.agent.session.header.cwd`, then the cwd
+ * pinned by `session/created`.
  * Every handler is wrapped: a plugin failure must never break a session.
  */
 
 import { classify, excerptOf, oneLine } from './classifier.js'
 import { dedupeKey, journalPaths, loadIssues, recordEvent, resolveIssue } from './store.js'
+import { writeSessionReport } from './report.js'
 
 export const name = 'observer'
 
-export const inject = ['tools']
+// `workingDirectory` is optional at runtime: when the service is missing the
+// plugin falls back to `session.header.cwd` instead of failing to load.
+export const inject = ['tools', 'workingDirectory']
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -50,6 +59,8 @@ function guard(scope, fn) {
 const JOURNAL_FOLDER = 'dsh-observations'
 /** Journal directory pinned once per process; null until a session cwd is known. */
 let pinnedJournalDir = null
+/** Session workspace pinned from `session/created`; null until a session appears. */
+let pinnedCwd = null
 /** True once the "no workspace available" warning has been printed. */
 let warnedNoWorkspace = false
 /** Events captured before the journal directory was pinned (oldest first). */
@@ -60,6 +71,7 @@ export const MAX_PENDING_EVENTS = 200
 /** Forget the pinned directory and the buffer (used by tests and hot reloads). */
 export function resetJournalState() {
   pinnedJournalDir = null
+  pinnedCwd = null
   warnedNoWorkspace = false
   pendingEvents.length = 0
 }
@@ -67,6 +79,11 @@ export function resetJournalState() {
 /** Current pinned journal directory, or null. */
 export function pinnedDir() {
   return pinnedJournalDir
+}
+
+/** Session workspace pinned by `session/created`, or null. */
+export function pinnedWorkspace() {
+  return pinnedCwd
 }
 
 /** Events waiting for a pinned directory (a copy, oldest first). */
@@ -124,10 +141,46 @@ function workspaceFromEnv() {
 }
 
 /**
+ * Remember a session workspace. The first acceptable cwd wins and stays pinned
+ * for the process; a cwd inside the DSH profile tree is rejected.
+ *
+ * @returns {string | null} the pinned workspace, or null when `cwd` is unusable
+ */
+export function rememberWorkspace(cwd) {
+  const path = builtin('path')
+  if (typeof cwd !== 'string' || cwd.trim() === '') return pinnedCwd
+  let resolved
+  try {
+    resolved = path.resolve(cwd)
+  } catch {
+    return pinnedCwd
+  }
+  if (isProfileDir(resolved)) {
+    // A cwd inside the DSH profile tree must never host the journal; the
+    // environment hint is the only acceptable replacement.
+    const base = workspaceFromEnv()
+    if (base === null) {
+      warnNoWorkspace(`cwd ${resolved} находится в профиле DSH, а рабочая область неизвестна`)
+      return pinnedCwd
+    }
+    if (pinnedJournalDir === null) {
+      pinnedCwd = base
+      pinnedJournalDir = path.join(base, JOURNAL_FOLDER)
+    }
+    return pinnedCwd
+  }
+  if (pinnedJournalDir === null) {
+    pinnedCwd = resolved
+    pinnedJournalDir = path.join(resolved, JOURNAL_FOLDER)
+  }
+  return pinnedCwd
+}
+
+/**
  * Journal directory for one event, pinned once per process.
  *
- * Order: `config.journalDir` always wins; otherwise the first non-empty
- * `exec.cwd` pins `<cwd>/dsh-observations` for the rest of the process.
+ * Order: `config.journalDir` always wins; an explicit cwd (from the Session)
+ * pins `<cwd>/dsh-observations`; otherwise the directory pinned earlier.
  * A cwd inside the DSH profile tree is rejected and replaced by a workspace
  * from the environment. Returns null when no workspace is known, so callers
  * buffer the event instead of writing into the profile directory.
@@ -151,9 +204,65 @@ export function resolveJournalDir(exec, config = {}) {
       return null
     }
   }
+  pinnedCwd = base
   pinnedJournalDir = path.join(base, JOURNAL_FOLDER)
   return pinnedJournalDir
 }
+
+/**
+ * Synchronous cwd chain: `exec.agent.session.header.cwd` and friends. Every
+ * link may be missing, so each step is checked separately.
+ */
+export function cwdFromAgent(agent) {
+  const path = builtin('path')
+  const candidates = [
+    () => agent.session.header.cwd,
+    () => agent.session.cwd,
+    () => agent.cwd,
+    () => agent.session.header.workingDirectory,
+  ]
+  for (const read of candidates) {
+    try {
+      const value = read()
+      if (typeof value === 'string' && value.trim() !== '') return path.resolve(value)
+    } catch {
+      // Missing link: try the next one.
+    }
+  }
+  return null
+}
+
+/** Session id from a Session object (`session.id`, mirrored by the header). */
+export function sessionIdOfSession(session) {
+  if (!session || typeof session !== 'object') return null
+  for (const value of [session.id, session.header && session.header.id, session.sessionId]) {
+    if (typeof value === 'string' && value !== '') return value
+  }
+  return null
+}
+
+/**
+ * cwd for one event: the `workingDirectory` service first (canonical), then the
+ * synchronous session chain, then whatever `session/created` pinned.
+ * Never throws and never falls back to `process.cwd()`.
+ */
+export async function cwdForExec(ctx, exec) {
+  const agent = exec && typeof exec === 'object' ? exec.agent : null
+  const service = ctx && typeof ctx === 'object' ? ctx.workingDirectory : null
+  if (agent && service && typeof service.ensure === 'function') {
+    try {
+      const ensured = await service.ensure(agent, exec && exec.signal)
+      if (typeof ensured === 'string' && ensured.trim() !== '') return ensured
+    } catch (error) {
+      warn('working-directory', error)
+    }
+  }
+  const fromAgent = cwdFromAgent(agent)
+  if (fromAgent !== null) return fromAgent
+  return pinnedCwd
+}
+
+/** Extract an agent name from whatever shape the harness hands over. */
 
 /** Flatten a tool result into text: strings, text blocks, structured fields. */
 export function resultText(result) {
@@ -189,6 +298,28 @@ function agentNameOf(agent) {
 const NO_WORKSPACE_TEXT =
   'рабочая область сессии ещё не известна, журнал не привязан к каталогу. ' +
   'Повторите вызов после первого инструментального шага в рабочей области.'
+
+/** Text for `observer_report` when there is not even a directory to look at. */
+const NO_JOURNAL_TEXT =
+  'Журнала пока нет: рабочая область ещё не известна (ни одна сессия не сообщила cwd), ' +
+  'поэтому каталог dsh-observations не создан. Наблюдения появятся после первого сбоя в рабочей области.'
+
+/**
+ * Journal directory for a tool call: the pinned directory, else the cwd the
+ * current session reports. Tools call this instead of `dirFor`, so a session
+ * that already reported its cwd never sees "рабочая область неизвестна".
+ */
+async function journalDirForCall(ctx, exec, config) {
+  // An explicit journalDir always wins and needs no session cwd.
+  if (config && typeof config.journalDir === 'string' && config.journalDir.trim() !== '') {
+    return resolveJournalDir({}, config)
+  }
+  if (pinnedJournalDir !== null) return pinnedJournalDir
+  const cwd = await cwdForExec(ctx, exec)
+  if (cwd === null) return null
+  rememberWorkspace(cwd)
+  return pinnedJournalDir
+}
 
 /** Markdown summary of the aggregate. */
 function buildReport(journalDir, { days, limit }) {
@@ -280,7 +411,6 @@ function clampInt(value, fallback, min, max) {
 export function apply(ctx, config = {}) {
   const settings = config && typeof config === 'object' ? config : {}
   const sessionIdByAgent = new WeakMap()
-  let lastCwd = null
 
   const dirFor = (exec) => {
     try {
@@ -289,6 +419,21 @@ export function apply(ctx, config = {}) {
       warn('resolve-journal-dir', error)
       return pinnedJournalDir
     }
+  }
+
+  /**
+   * Journal directory for one event: cwd from the agent/session (or the
+   * `workingDirectory` service), pinned, and only then used. Returns the pinned
+   * directory, or null so the caller buffers the event.
+   */
+  const dirForEvent = async (exec) => {
+    try {
+      const cwd = await cwdForExec(ctx, exec)
+      if (cwd !== null) rememberWorkspace(cwd)
+    } catch (error) {
+      warn('resolve-cwd', error)
+    }
+    return dirFor({})
   }
 
   /** Append every buffered event once a directory exists. */
@@ -324,27 +469,32 @@ export function apply(ctx, config = {}) {
   /* ---- cwd tracking: waterfall, always continues ---- */
   if (ctx && typeof ctx.on === 'function') {
     ctx.on('tools/pre-execute', (exec, next) => {
+      // `exec` has no `cwd` field; the workspace comes from the Session object.
+      guard('pre-execute', () => cwdForExec(ctx, exec).then((cwd) => {
+        if (cwd !== null) rememberWorkspace(cwd)
+      }))
       try {
-        if (exec && typeof exec.cwd === 'string' && exec.cwd !== '') lastCwd = exec.cwd
+        return next()
       } catch (error) {
         warn('pre-execute', error)
+        throw error
       }
-      return next()
     })
 
     /* ---- tool results ---- */
-    ctx.on('tools/result', (exec, result) => guard('tools/result', () => {
+    ctx.on('tools/result', (exec, result) => guard('tools/result', async () => {
       const toolName = exec && typeof exec.name === 'string' ? exec.name : null
       const isError = Boolean(result && result.isError === true)
       const text = resultText(result)
       const verdict = classify({ toolName, text, isError })
       if (verdict === null) return
-      const sessionId = sessionIdOf(exec, null)
-      write(dirFor(exec), {
+      const agent = exec && exec.agent ? exec.agent : null
+      const sessionId = sessionIdOf(exec, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
+      write(await dirForEvent(exec), {
         category: verdict.category,
         severity: verdict.severity,
         tool: toolName,
-        agent: null,
+        agent: agentNameOf(agent),
         excerpt: excerptOf(text),
         sessionId,
         source: 'auto',
@@ -352,12 +502,12 @@ export function apply(ctx, config = {}) {
     }))
 
     /* ---- agent errors ---- */
-    ctx.on('agent/error', (payload) => guard('agent/error', () => {
+    ctx.on('agent/error', (payload) => guard('agent/error', async () => {
       const agent = payload && payload.agent ? payload.agent : null
       const error = payload && payload.error ? payload.error : null
       const text = error && error.message ? `${error.code ? `${error.code}: ` : ''}${error.message}` : resultText(error)
-      const sessionId = sessionIdOf(null, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
-      write(dirFor({ cwd: lastCwd }), {
+      const sessionId = sessionIdOfSession(agent) || sessionIdOf(null, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
+      write(await dirForEvent({ agent }), {
         category: 'agent_error',
         severity: 'high',
         tool: null,
@@ -369,14 +519,14 @@ export function apply(ctx, config = {}) {
     }))
 
     ctx.on('agent/request-error', (payload, next) => {
-      guard('agent/request-error', () => {
+      guard('agent/request-error', async () => {
         const agent = payload && payload.agent ? payload.agent : null
         const failure = payload && payload.failure ? payload.failure : null
         const text = failure && failure.message
           ? `${failure.code ? `${failure.code}: ` : ''}${failure.message}`
           : resultText(failure) || resultText(payload)
-        const sessionId = sessionIdOf(null, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
-        write(dirFor({ cwd: lastCwd }), {
+        const sessionId = sessionIdOfSession(agent) || sessionIdOf(null, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
+        write(await dirForEvent({ agent }), {
           category: 'agent_error',
           severity: 'medium',
           tool: null,
@@ -392,7 +542,7 @@ export function apply(ctx, config = {}) {
     ctx.on('session/created', (payload) => guard('session/created', () => {
       const session = payload && payload.session ? payload.session : payload
       const agent = payload && payload.agent ? payload.agent : null
-      const id = sessionIdOf(session, agent)
+      const id = sessionIdOfSession(session) || sessionIdOf(session, agent)
       if (agent && id) {
         try {
           sessionIdByAgent.set(agent, id)
@@ -400,11 +550,17 @@ export function apply(ctx, config = {}) {
           // WeakMap keys must be objects; ignore anything else.
         }
       }
+      // The Session object carries the absolute workspace: pin it here.
+      const cwd = session && session.header ? session.header.cwd : null
+      if (typeof cwd === 'string' && cwd.trim() !== '') {
+        rememberWorkspace(cwd)
+        if (pendingEvents.length > 0 && pinnedJournalDir !== null) flushPending(pinnedJournalDir)
+      }
     }))
 
     ctx.on('agent/created', (payload) => guard('agent/created', () => {
       const agent = payload && payload.agent ? payload.agent : payload
-      const id = sessionIdOf(null, agent)
+      const id = sessionIdOfSession(agent) || sessionIdOf(null, agent)
       if (agent && id) {
         try {
           sessionIdByAgent.set(agent, id)
@@ -413,6 +569,23 @@ export function apply(ctx, config = {}) {
         }
       }
     }))
+
+    /* ---- end of session: build the cumulative report (awaited hook) ---- */
+    ctx.on('session/flush', async (payload) => {
+      try {
+        const session = payload && payload.session ? payload.session : payload
+        const sessionId = sessionIdOfSession(session)
+        const cwd = session && session.header && typeof session.header.cwd === 'string' ? session.header.cwd : pinnedCwd
+        if (cwd) rememberWorkspace(cwd)
+        const journalDir = dirFor({})
+        if (!journalDir) return
+        if (pendingEvents.length > 0) flushPending(journalDir)
+        writeSessionReport(journalDir, { sessionId, cwd: cwd || null })
+      } catch (error) {
+        // The harness awaits this hook: a throw would break shutdown.
+        warn('session/flush', error)
+      }
+    })
   }
 
   if (!ctx || !ctx.tools || typeof ctx.tools.register !== 'function') return
@@ -438,8 +611,10 @@ export function apply(ctx, config = {}) {
       try {
         const days = clampInt(args && args.days, 7, 0, 3650)
         const limit = clampInt(args && args.limit, 10, 1, 50)
-        const journalDir = dirFor(exec)
-        if (!journalDir) return fail(NO_WORKSPACE_TEXT)
+        const journalDir = await journalDirForCall(ctx, exec, settings)
+        // No directory at all is a plain answer, not an error: there is nothing
+        // to read yet. The caller keeps the tool result clean.
+        if (!journalDir) return { text: NO_JOURNAL_TEXT }
         const text = buildReport(journalDir, { days, limit })
         return { text, journalDir }
       } catch (error) {
@@ -473,7 +648,7 @@ export function apply(ctx, config = {}) {
         const summary = oneLine(args && args.summary)
         if (category === '' || summary === '') return fail('category and summary are required')
         const severity = ['low', 'medium', 'high'].includes(args && args.severity) ? args.severity : 'medium'
-        const journalDir = dirFor(exec)
+        const journalDir = await journalDirForCall(ctx, exec, settings)
         if (!journalDir) {
           return {
             text: `Событие не записано: ${NO_WORKSPACE_TEXT} Оно потеряется, как только закончится сессия.`,
@@ -487,7 +662,7 @@ export function apply(ctx, config = {}) {
           tool: null,
           agent: null,
           excerpt,
-          sessionId: sessionIdOf(exec, null),
+          sessionId: sessionIdOfSession(exec && exec.agent) || sessionIdOf(exec, exec && exec.agent),
           source: 'agent_reported',
           dedupeKey: dedupeKey(category, null, excerpt),
         })
@@ -518,7 +693,7 @@ export function apply(ctx, config = {}) {
       try {
         const key = oneLine(args && args.key)
         if (key === '') return fail('key is required')
-        const journalDir = dirFor(exec)
+        const journalDir = await journalDirForCall(ctx, exec, settings)
         if (!journalDir) return fail(NO_WORKSPACE_TEXT)
         const outcome = resolveIssue(journalDir, key)
         if (!outcome.ok) return fail(outcome.error)

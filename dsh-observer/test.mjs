@@ -16,6 +16,7 @@ import {
   isProfileDir,
   pendingSnapshot,
   pinnedDir,
+  pinnedWorkspace,
   resetJournalState,
   resolveJournalDir,
   resultText,
@@ -29,6 +30,7 @@ import {
   normalizeForDedupe,
   recordEvent,
 } from './store.js'
+import { reportPaths, loadRecommendations } from './report.js'
 
 const stats = { pass: 0, fail: 0 }
 
@@ -54,6 +56,49 @@ function mount(journalDir) {
   const tools = new Map(registry.map((definition) => [definition.name, definition]))
   return { tools, events }
 }
+
+/**
+ * Same as mount(), but with an explicit `ctx.workingDirectory` service (or
+ * `null` to simulate a DSH build without it).
+ */
+function mountWithService(journalDir, service) {
+  resetJournalState()
+  const registry = []
+  const events = new Map()
+  const ctx = {
+    on(event, handler) {
+      const list = events.get(event) || []
+      list.push(handler)
+      events.set(event, list)
+    },
+    tools: { register: (definition) => registry.push(definition) },
+  }
+  if (service !== null) ctx.workingDirectory = service
+  apply(ctx, journalDir ? { journalDir } : {})
+  const tools = new Map(registry.map((definition) => [definition.name, definition]))
+  return { tools, events }
+}
+
+/** Minimal Session object with the fields the plugin reads. */
+function fakeSession(id, cwd) {
+  return { id, header: { id, cwd }, seq: 0 }
+}
+
+/** Minimal agent object: `agent.id` equals the session id, `agent.session` is live. */
+function fakeAgent(id, cwd) {
+  return { id, name: 'coder', session: fakeSession(id, cwd) }
+}
+
+/** exec as the DSH pipeline hands it over: name/arguments/agent/signal, no cwd. */
+function fakeExec(name, agent, signal) {
+  return { callId: 'c1', rootCallId: 'c1', name, arguments: {}, agent, signal: signal || new AbortController().signal }
+}
+
+/**
+ * Handler bodies that touch the cwd service are async, so a hook may still be
+ * writing when its call returns. Drain the microtask queue before asserting.
+ */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0))
 
 const shared = mount(path.join(os.tmpdir(), 'dsh-observer-plugin-scope'))
 const tools = shared.tools
@@ -86,6 +131,7 @@ function tmpDir() {
 await run('plugin exports name/inject/apply and registers 3 tools', () => {
   assert(pluginName === 'observer', 'name')
   assert(Array.isArray(inject) && inject.includes('tools'), 'inject')
+  assert(inject.includes('workingDirectory'), 'workingDirectory injected (optional at runtime)')
   assert(typeof apply === 'function', 'apply')
   assert([...tools.keys()].sort().join(',') === 'observer_log,observer_report,observer_resolve', 'tools')
 })
@@ -131,7 +177,7 @@ await run('isProfileDir: recognises <DSH_HOME>/profiles, not the workspace', () 
 await run('handlers: tools/result with isError writes a journal entry', async () => {
   const dir = tmpDir()
   const handler = mount(dir).events.get('tools/result')[0]
-  await handler({ name: 'pwsh', cwd: dir, sessionId: 's1' }, { isError: true, text: 'CommandNotFoundException: pnpm' })
+  await handler(fakeExec('pwsh', fakeAgent('s1', dir)), { isError: true, text: 'CommandNotFoundException: pnpm' })
   const data = loadIssues(dir)
   assert(data.issues.length === 1, `expected 1 issue, got ${data.issues.length}`)
   assert(data.issues[0].category === 'command_missing', `category ${data.issues[0].category}`)
@@ -145,7 +191,7 @@ await run('handlers: tools/result with isError writes a journal entry', async ()
 
 await run('handlers: healthy tools/result writes nothing', async () => {
   const dir = tmpDir()
-  await mount(dir).events.get('tools/result')[0]({ name: 'read', cwd: dir }, { text: 'file contents ok' })
+  await mount(dir).events.get('tools/result')[0](fakeExec('read', fakeAgent('s1', dir)), { text: 'file contents ok' })
   assert(!fs.existsSync(journalPaths(dir).issues), 'no issues.json for a healthy result')
 })
 
@@ -171,6 +217,7 @@ await run('handlers: agent/request-error continues the chain', async () => {
     next,
   )
   assert(called === true && out === 'ok', 'next() called')
+  await settle()
   assert(loadIssues(dir).issues[0].severity === 'medium', 'request error is medium')
 })
 
@@ -178,7 +225,7 @@ await run('handlers: tools/pre-execute tracks cwd and always calls next()', asyn
   const dir = tmpDir()
   const handler = mount(dir).events.get('tools/pre-execute')[0]
   let called = false
-  const out = await handler({ name: 'read', cwd: dir }, () => {
+  const out = await handler(fakeExec('read', fakeAgent('s1', dir)), () => {
     called = true
     return 'next-result'
   })
@@ -188,8 +235,9 @@ await run('handlers: tools/pre-execute tracks cwd and always calls next()', asyn
 await run('handlers: subagent wait timeout and budget are classified', async () => {
   const dir = tmpDir()
   const handler = mount(dir).events.get('tools/result')[0]
-  await handler({ name: 'wait_agent', cwd: dir }, { text: 'subagent still running after 60s' })
-  await handler({ name: 'closerouter_billing', cwd: dir }, { isError: true, text: 'not enough credit' })
+  const agent = fakeAgent('s1', dir)
+  await handler(fakeExec('wait_agent', agent), { text: 'subagent still running after 60s' })
+  await handler(fakeExec('closerouter_billing', agent), { isError: true, text: 'not enough credit' })
   const categories = loadIssues(dir).issues.map((issue) => issue.category).sort()
   assert(categories.join(',') === 'budget,subagent_stall', categories.join(','))
 })
@@ -203,11 +251,12 @@ await run('pinning: events without cwd are buffered, then all land in <cwd>/dsh-
 
   await agentError({ agent: { name: 'coder' }, error: { message: 'boom one' } })
   await requestError({ agent: { name: 'coder' }, failure: { message: 'boom two' } }, () => 'ok')
+  await settle()
   assert(pendingSnapshot().length === 2, `buffered 2, got ${pendingSnapshot().length}`)
   assert(pinnedDir() === null, 'nothing pinned yet')
   assert(!fs.existsSync(path.join(dir, 'dsh-observations')), 'no journal before cwd')
 
-  await result({ name: 'read', cwd: dir }, { isError: true, text: 'Permission denied' })
+  await result(fakeExec('read', fakeAgent('s1', dir)), { isError: true, text: 'Permission denied' })
   const paths = journalPaths(path.join(dir, 'dsh-observations'))
   assert(fs.existsSync(paths.issues), 'journal created under the session cwd')
   const rows = fs.readFileSync(paths.journal, 'utf8').trim().split('\n').map((line) => JSON.parse(line))
@@ -221,8 +270,8 @@ await run('pinning: two different cwds share ONE journal bound to the first cwd'
   const dirB = tmpDir()
   const local = mount(undefined)
   const result = local.events.get('tools/result')[0]
-  await result({ name: 'read', cwd: dirA }, { isError: true, text: 'Permission denied in A' })
-  await result({ name: 'read', cwd: dirB }, { isError: true, text: 'Permission denied in B' })
+  await result(fakeExec('read', fakeAgent('s1', dirA)), { isError: true, text: 'Permission denied in A' })
+  await result(fakeExec('read', fakeAgent('s2', dirB)), { isError: true, text: 'Permission denied in B' })
   const pathsA = journalPaths(path.join(dirA, 'dsh-observations'))
   assert(fs.existsSync(pathsA.issues), 'journal lives under the first cwd')
   assert(!fs.existsSync(path.join(dirB, 'dsh-observations')), 'second cwd ignored')
@@ -242,7 +291,8 @@ await run('pinning: cwd inside <DSH_HOME>/profiles is rejected, nothing written 
   try {
     const local = mount(undefined)
     const result = local.events.get('tools/result')[0]
-    await result({ name: 'read', cwd: profileDir }, { isError: true, text: 'Permission denied' })
+    await result(fakeExec('read', fakeAgent('s1', profileDir)), { isError: true, text: 'Permission denied' })
+    await settle()
     assert(!fs.existsSync(path.join(profileDir, 'dsh-observations')), 'no journal in the profile dir')
     assert(!fs.existsSync(path.join(home, 'dsh-observations')), 'no journal in the DSH home')
     assert(pinnedDir() === null, 'nothing pinned')
@@ -253,7 +303,8 @@ await run('pinning: cwd inside <DSH_HOME>/profiles is rejected, nothing written 
     env.DSH_SESSION_WORKSPACE = workspace
     resetJournalState()
     const redirected = mount(undefined).events.get('tools/result')[0]
-    await redirected({ name: 'read', cwd: profileDir }, { isError: true, text: 'Permission denied' })
+    await redirected(fakeExec('read', fakeAgent('s1', profileDir)), { isError: true, text: 'Permission denied' })
+    await settle()
     assert(pinnedDir() === path.join(workspace, 'dsh-observations'), 'redirected to DSH_SESSION_WORKSPACE')
     assert(fs.existsSync(journalPaths(path.join(workspace, 'dsh-observations')).issues), 'journal in workspace')
   } finally {
@@ -272,7 +323,7 @@ await run('pinning: buffer is capped at MAX_PENDING_EVENTS, oldest dropped', asy
     await agentError({ agent: { name: 'coder' }, error: { message: `boom ${i}` } })
   }
   assert(pendingSnapshot().length === MAX_PENDING_EVENTS, `capped, got ${pendingSnapshot().length}`)
-  await local.events.get('tools/result')[0]({ name: 'read', cwd: dir }, { isError: true, text: 'Permission denied' })
+  await local.events.get('tools/result')[0](fakeExec('read', fakeAgent('s1', dir)), { isError: true, text: 'Permission denied' })
   const rows = fs.readFileSync(journalPaths(path.join(dir, 'dsh-observations')).journal, 'utf8').trim().split('\n')
   assert(rows.length === MAX_PENDING_EVENTS + 1, `flushed buffer + new event, got ${rows.length}`)
 })
@@ -281,7 +332,8 @@ await run('tools: without a pinned workspace they answer in text, never throw', 
   resetJournalState()
   const local = mount(undefined).tools
   const report = await local.get('observer_report').execute({}, {})
-  assert(report.text.startsWith('ERROR:') && report.text.includes('рабочая область'), report.text)
+  assert(report.text.includes('Журнала пока нет'), report.text)
+  assert(report.error === undefined || report.error === null, 'no error field, just an explanation')
   const logged = await local.get('observer_log').execute({ category: 'quality', summary: 'x' }, {})
   assert(logged.text.includes('не записано'), logged.text)
   const resolved = await local.get('observer_resolve').execute({ key: 'abc' }, {})
@@ -529,7 +581,8 @@ await run('store: corrupt issues.json is recovered instead of throwing', () => {
 
 /* ------------------------------------------------------------------- tools */
 
-const exec = (dir) => ({ name: 'observer_report', cwd: dir })
+// Tool calls arrive with the calling agent (which owns the Session), never with a cwd.
+const exec = (dir) => fakeExec('observer_report', fakeAgent('s-tool', dir))
 
 await run('observer_report: explains a missing journal', async () => {
   const dir = tmpDir()
@@ -577,6 +630,282 @@ await run('resultText flattens harness shapes', () => {
   assert(resultText({ content: [{ type: 'text', text: 'a' }] }).includes('a'), 'content blocks')
   assert(resultText('plain') === 'plain', 'string')
   assert(resultText(null) === '', 'null')
+})
+
+/* ------------------------------------------------- cwd from the Session (bug) */
+
+await run('cwd: session/created pins session.header.cwd and flushes the buffer', async () => {
+  const dir = tmpDir()
+  const local = mount(undefined)
+  const agentError = local.events.get('agent/error')[0]
+  const created = local.events.get('session/created')[0]
+
+  await agentError({ agent: { name: 'coder' }, error: { message: 'boom before cwd' } })
+  await settle()
+  assert(pendingSnapshot().length === 1, 'event buffered before the session')
+  assert(pinnedDir() === null, 'nothing pinned before the session')
+
+  created(fakeSession('sess-1', dir))
+  assert(pinnedDir() === path.join(dir, 'dsh-observations'), `pinned from header.cwd, got ${pinnedDir()}`)
+  assert(pinnedWorkspace() === dir, 'workspace pinned')
+  assert(pendingSnapshot().length === 0, 'buffer flushed on session/created')
+  assert(loadIssues(path.join(dir, 'dsh-observations')).issues.length === 1, 'buffered event landed in the session journal')
+})
+
+await run('cwd: events after session/created land in the right directory', async () => {
+  const dir = tmpDir()
+  const local = mount(undefined)
+  local.events.get('session/created')[0](fakeSession('sess-2', dir))
+  // No agent on the exec: the pinned workspace must be used.
+  await local.events.get('tools/result')[0](fakeExec('pwsh', undefined), { isError: true, text: 'Permission denied' })
+  await settle()
+  const rows = fs.readFileSync(journalPaths(path.join(dir, 'dsh-observations')).journal, 'utf8').trim().split('\n')
+  assert(rows.length === 1, `one row in the session journal, got ${rows.length}`)
+})
+
+await run('cwd: exec has no cwd field — tools/result still resolves via exec.agent.session', async () => {
+  const dir = tmpDir()
+  const local = mount(undefined)
+  const execObj = fakeExec('pwsh', fakeAgent('sess-3', dir))
+  assert(!('cwd' in execObj), 'the fake exec mirrors the real ToolExecution: no cwd')
+  await local.events.get('tools/result')[0](execObj, { isError: true, text: 'Permission denied' })
+  await settle()
+  assert(pinnedDir() === path.join(dir, 'dsh-observations'), 'resolved from agent.session.header.cwd')
+})
+
+await run('cwd: session.header.cwd inside <DSH_HOME>/profiles is rejected', async () => {
+  const home = tmpDir()
+  const profileDir = path.join(home, 'profiles', 'desktop')
+  fs.mkdirSync(profileDir, { recursive: true })
+  const env = process.env
+  const saved = { DSH_HOME: env.DSH_HOME, DSH_WORKSPACE: env.DSH_WORKSPACE, DSH_SESSION_WORKSPACE: env.DSH_SESSION_WORKSPACE }
+  env.DSH_HOME = home
+  delete env.DSH_WORKSPACE
+  delete env.DSH_SESSION_WORKSPACE
+  try {
+    const local = mount(undefined)
+    local.events.get('session/created')[0](fakeSession('sess-4', profileDir))
+    assert(pinnedDir() === null, 'profile cwd rejected, nothing pinned')
+    await local.events.get('tools/result')[0](fakeExec('pwsh', undefined), { isError: true, text: 'Permission denied' })
+    await settle()
+    assert(!fs.existsSync(path.join(profileDir, 'dsh-observations')), 'no journal in the profile tree')
+    assert(pendingSnapshot().length === 1, 'event buffered instead of written into the profile')
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete env[key]
+      else env[key] = value
+    }
+  }
+})
+
+await run('cwd: workingDirectory.ensure() wins and pins its result', async () => {
+  const dir = tmpDir()
+  const ensured = tmpDir()
+  const calls = []
+  const service = {
+    async ensure(agent, signal) {
+      calls.push({ agent, signal })
+      return ensured
+    },
+  }
+  const local = mountWithService(undefined, service)
+  const agent = fakeAgent('sess-5', dir)
+  await local.events.get('tools/result')[0](fakeExec('pwsh', agent), { isError: true, text: 'Permission denied' })
+  await settle()
+  assert(calls.length === 1 && calls[0].agent === agent, 'ensure called with the exec agent')
+  assert(pinnedDir() === path.join(ensured, 'dsh-observations'), `pinned to the ensured cwd, got ${pinnedDir()}`)
+  assert(!fs.existsSync(path.join(dir, 'dsh-observations')), 'session header cwd not used when ensure answers')
+})
+
+await run('cwd: a throwing/missing workingDirectory service falls back to session.header.cwd', async () => {
+  const dir = tmpDir()
+  const service = {
+    async ensure() {
+      throw new Error('service exploded')
+    },
+  }
+  const local = mountWithService(undefined, service)
+  await local.events.get('tools/result')[0](fakeExec('pwsh', fakeAgent('sess-6', dir)), { isError: true, text: 'Permission denied' })
+  await settle()
+  assert(pinnedDir() === path.join(dir, 'dsh-observations'), `fell back to header.cwd, got ${pinnedDir()}`)
+
+  // No service at all (older DSH build): still works, still no throw.
+  const dir2 = tmpDir()
+  const bare = mountWithService(undefined, null)
+  await bare.events.get('tools/result')[0](fakeExec('pwsh', fakeAgent('sess-7', dir2)), { isError: true, text: 'Permission denied' })
+  await settle()
+  assert(pinnedDir() === path.join(dir2, 'dsh-observations'), 'no service -> header.cwd')
+})
+
+await run('observer_report: uses the session cwd, never says "workspace unknown"', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  local.events.get('session/created')[0](fakeSession('sess-8', dir))
+  const out = await local.tools.get('observer_report').execute({}, fakeExec('observer_report', undefined))
+  assert(!out.text.includes('рабочая область сессии ещё не известна'), out.text)
+  assert(out.text.includes('Журнала пока нет'), `explains the missing journal, got: ${out.text}`)
+  assert(out.error === undefined || out.error === null, 'no error field')
+})
+
+/* ----------------------------------------- end-of-session report (part 2) */
+
+/** Run one whole session: create it, record events, then let it flush. */
+async function runSession(local, { id, cwd, events: list = [] }) {
+  local.events.get('session/created')[0](fakeSession(id, cwd))
+  const result = local.events.get('tools/result')[0]
+  const agent = fakeAgent(id, cwd)
+  for (const [toolName, text] of list) {
+    await result(fakeExec(toolName, agent), { isError: true, text })
+  }
+  await settle()
+  await local.events.get('session/flush')[0](fakeSession(id, cwd))
+}
+
+/** Report text for a session workspace (the journal lives in <cwd>/dsh-observations). */
+const readReport = (dir) => fs.readFileSync(reportPaths(path.join(dir, 'dsh-observations')).report, 'utf8')
+
+await run('report: first session prints both categories as FULL blocks', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, {
+    id: 'sess-a',
+    cwd: dir,
+    events: [['pwsh', '[sandbox: file access denied under workspace-write mode]'], ['run_script', 'CommandNotFoundException']],
+  })
+  const text = readReport(dir)
+  assert(text.startsWith('# Отчёт наблюдателя DSH'), 'title')
+  assert(text.includes('## Новое в этой сессии'), 'new section')
+  assert(text.includes('### sandbox_denied — high'), 'sandbox block')
+  assert(text.includes('### command_missing — medium'), 'command_missing block')
+  assert(text.includes('Рекомендация: '), 'recommendation text present')
+  assert(text.includes('писать только в рабочую область') || text.includes('Писать только в рабочую область'), 'concrete recommendation')
+  const registry = loadRecommendations(path.join(dir, 'dsh-observations'))
+  assert(Object.keys(registry.items).length === 2, 'two registry items')
+  for (const item of Object.values(registry.items)) {
+    assert(item.status === 'open' && item.reportedIn.includes('sess-a'), 'open + reportedIn')
+  }
+})
+
+await run('report: second session with the same categories does NOT repeat the recommendation text', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, {
+    id: 'sess-a',
+    cwd: dir,
+    events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']],
+  })
+  await runSession(local, {
+    id: 'sess-b',
+    cwd: dir,
+    events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']],
+  })
+  const text = readReport(dir)
+  assert(!text.includes('Рекомендация: '), `no repeated recommendation, got:\n${text}`)
+  assert(text.includes('## Открыто давно (без повторов)'), 'compact section')
+  assert(/- \[high\] sandbox_denied — открыто 2 сессии, 2 раз, впервые \d{4}-\d{2}-\d{2}/.test(text), text)
+  assert(text.includes('Новых проблем нет'), 'nothing new in session B')
+})
+
+await run('report: third session with a NEW category -> new full block, old ones compact', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  const denial = ['pwsh', '[sandbox: file access denied under workspace-write mode]']
+  await runSession(local, { id: 'sess-a', cwd: dir, events: [denial] })
+  await runSession(local, { id: 'sess-b', cwd: dir, events: [denial] })
+  await runSession(local, { id: 'sess-c', cwd: dir, events: [denial, ['closerouter_billing', 'insufficient credit']] })
+  const text = readReport(dir)
+  assert(text.includes('### budget — high'), 'new category gets a full block')
+  assert(text.includes('Рекомендация: '), 'recommendation printed for the new one')
+  assert(!text.includes('### sandbox_denied'), 'old category is not a full block any more')
+  assert(/- \[high\] sandbox_denied — открыто 3 сессии, 3 раз/.test(text), 'old category is a compact counter line')
+  assert((text.match(/Рекомендация: /g) || []).length === 1, 'exactly one recommendation text')
+})
+
+await run('report: a problem absent for 3 sessions becomes resolved ("похоже исправлено")', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, {
+    id: 'sess-a',
+    cwd: dir,
+    events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']],
+  })
+  for (const id of ['sess-b', 'sess-c', 'sess-d']) {
+    await runSession(local, { id, cwd: dir, events: [['pwsh', 'CommandNotFoundException']] })
+  }
+  const text = readReport(dir)
+  assert(text.includes('## Похоже исправлено'), 'resolved section')
+  assert(/- \[high\] sandbox_denied — похоже исправлено/.test(text), text)
+  const registry = loadRecommendations(path.join(dir, 'dsh-observations'))
+  const item = Object.values(registry.items).find((entry) => entry.category === 'sandbox_denied')
+  assert(item && item.status === 'resolved', `status resolved, got ${item && item.status}`)
+  assert(item.resolvedAt, 'resolvedAt set')
+})
+
+await run('report: flush with an internal error never throws outward', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  local.events.get('session/created')[0](fakeSession('sess-x', dir))
+  const flush = local.events.get('session/flush')[0]
+  const journalDir = path.join(dir, 'dsh-observations')
+  fs.mkdirSync(journalDir, { recursive: true })
+  // Block the registry write: a directory where recommendations.json should be.
+  fs.mkdirSync(reportPaths(journalDir).recommendations, { recursive: true })
+  let threw = null
+  try {
+    await flush(fakeSession('sess-x', dir))
+    await flush(fakeSession('sess-y', dir))
+  } catch (error) {
+    threw = error
+  }
+  assert(threw === null, `flush must swallow its own errors, got ${threw && threw.message}`)
+})
+
+await run('report: unchanged content does not rewrite REPORT.md', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, {
+    id: 'sess-a',
+    cwd: dir,
+    events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']],
+  })
+  // A second flush of the same session moves the recommendation from "new" to
+  // "compact" — that is a real change and must be written.
+  await local.events.get('session/flush')[0](fakeSession('sess-a', dir))
+  const reportPath = reportPaths(path.join(dir, 'dsh-observations')).report
+  const before = fs.readFileSync(reportPath, 'utf8')
+  const mtimeBefore = fs.statSync(reportPath).mtimeMs
+  // From here nothing changes but the timestamps: the file must stay untouched.
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  await local.events.get('session/flush')[0](fakeSession('sess-a', dir))
+  const after = fs.readFileSync(reportPath, 'utf8')
+  assert(fs.statSync(reportPath).mtimeMs === mtimeBefore, 'mtime unchanged for identical content')
+  assert(before === after, 'content unchanged')
+})
+
+await run('report: one cumulative REPORT.md, no per-session files', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  for (const id of ['sess-a', 'sess-b', 'sess-c']) {
+    await runSession(local, { id, cwd: dir, events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']] })
+  }
+  const files = fs.readdirSync(path.join(dir, 'dsh-observations')).sort()
+  assert(files.includes('REPORT.md') && files.includes('recommendations.json'), files.join(','))
+  assert(files.filter((name) => name.startsWith('REPORT') && name.endsWith('.md')).length === 1, 'exactly one report')
+  assert(!files.some((name) => name.includes('sess-')), 'no per-session files')
+  const text = readReport(dir)
+  assert(text.includes('Последние сессии:'), 'recent sessions listed')
+  assert((text.match(/^- sess-/gm) || []).length <= 5, 'at most 5 sessions listed')
+})
+
+await run('report: registry survives a corrupt recommendations.json', async () => {
+  const dir = tmpDir()
+  const local = mountWithService(undefined, null)
+  await runSession(local, { id: 'sess-a', cwd: dir, events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']] })
+  fs.writeFileSync(reportPaths(path.join(dir, 'dsh-observations')).recommendations, '{not json', 'utf8')
+  await runSession(local, { id: 'sess-b', cwd: dir, events: [['pwsh', '[sandbox: file access denied under workspace-write mode]']] })
+  const registry = loadRecommendations(path.join(dir, 'dsh-observations'))
+  assert(Object.keys(registry.items).length === 1, 'registry rebuilt')
+  assert(readReport(dir).includes('## Отчёт наблюдателя DSH') || readReport(dir).startsWith('# Отчёт'), 'report written')
 })
 
 /* ---------------------------------------------------------------- teardown */
