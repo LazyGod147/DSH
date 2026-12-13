@@ -1,0 +1,536 @@
+/**
+ * Observer: passively records failures and frictions into a local journal.
+ *
+ * The plugin does no work of its own: it only listens on harness events
+ * (`tools/result`, `agent/error`, `agent/request-error`, `session/created`,
+ * `agent/created`) plus one waterfall (`tools/pre-execute`, used solely to learn
+ * the session cwd) and appends classified entries to `<cwd>/dsh-observations`.
+ * Every handler is wrapped: a plugin failure must never break a session.
+ */
+
+import { classify, excerptOf, oneLine } from './classifier.js'
+import { dedupeKey, journalPaths, loadIssues, recordEvent, resolveIssue } from './store.js'
+
+export const name = 'observer'
+
+export const inject = ['tools']
+
+/* ------------------------------------------------------------------ helpers */
+
+function builtin(id) {
+  const proc = globalThis.process
+  if (proc && typeof proc.getBuiltinModule === 'function') return proc.getBuiltinModule(id)
+  throw new Error(`cannot load node builtin '${id}' (process.getBuiltinModule unavailable)`)
+}
+
+/** Quiet diagnostics: stderr only, never a throw. */
+function warn(scope, error) {
+  try {
+    const message = error && error.message ? error.message : String(error)
+    if (globalThis.process && globalThis.process.stderr && typeof globalThis.process.stderr.write === 'function') {
+      globalThis.process.stderr.write(`[dsh-observer] ${scope}: ${message}\n`)
+    }
+  } catch {
+    // Diagnostics are best-effort.
+  }
+}
+
+/** Run one handler body without letting anything escape into the harness. */
+function guard(scope, fn) {
+  try {
+    const result = fn()
+    if (result && typeof result.then === 'function') return result.catch((error) => warn(scope, error))
+    return result
+  } catch (error) {
+    warn(scope, error)
+  }
+}
+
+/** Journal folder name inside the session workspace. */
+const JOURNAL_FOLDER = 'dsh-observations'
+/** Journal directory pinned once per process; null until a session cwd is known. */
+let pinnedJournalDir = null
+/** True once the "no workspace available" warning has been printed. */
+let warnedNoWorkspace = false
+/** Events captured before the journal directory was pinned (oldest first). */
+const pendingEvents = []
+/** Buffer cap: beyond this the oldest events are dropped. */
+export const MAX_PENDING_EVENTS = 200
+
+/** Forget the pinned directory and the buffer (used by tests and hot reloads). */
+export function resetJournalState() {
+  pinnedJournalDir = null
+  warnedNoWorkspace = false
+  pendingEvents.length = 0
+}
+
+/** Current pinned journal directory, or null. */
+export function pinnedDir() {
+  return pinnedJournalDir
+}
+
+/** Events waiting for a pinned directory (a copy, oldest first). */
+export function pendingSnapshot() {
+  return pendingEvents.slice()
+}
+
+/** Print the "nowhere to write" warning once per process. */
+function warnNoWorkspace(reason) {
+  if (warnedNoWorkspace) return
+  warnedNoWorkspace = true
+  try {
+    const stderr = globalThis.process && globalThis.process.stderr
+    if (stderr && typeof stderr.write === 'function') {
+      stderr.write(`[dsh-observer] журнал отключён: ${reason}\n`)
+    }
+  } catch {
+    // Diagnostics are best-effort.
+  }
+}
+
+/** DSH home: $DSH_HOME, else %USERPROFILE%\.dsh. */
+function dshHome() {
+  const path = builtin('path')
+  const env = (globalThis.process && globalThis.process.env) || {}
+  if (typeof env.DSH_HOME === 'string' && env.DSH_HOME !== '') return path.resolve(env.DSH_HOME)
+  const home = env.USERPROFILE || env.HOME
+  if (typeof home === 'string' && home !== '') return path.join(home, '.dsh')
+  return null
+}
+
+/** True when a directory lives under `<DSH_HOME>\profiles`. */
+export function isProfileDir(dir) {
+  try {
+    const path = builtin('path')
+    const home = dshHome()
+    if (home === null || typeof dir !== 'string' || dir === '') return false
+    const profiles = path.resolve(home, 'profiles').toLowerCase()
+    const target = path.resolve(dir).toLowerCase()
+    return target === profiles || target.startsWith(`${profiles}${path.sep}`)
+  } catch {
+    return false
+  }
+}
+
+/** Workspace hint from the environment, when the harness exports one. */
+function workspaceFromEnv() {
+  const path = builtin('path')
+  const env = (globalThis.process && globalThis.process.env) || {}
+  for (const name of ['DSH_SESSION_WORKSPACE', 'DSH_WORKSPACE']) {
+    const value = env[name]
+    if (typeof value === 'string' && value !== '') return path.resolve(value)
+  }
+  return null
+}
+
+/**
+ * Journal directory for one event, pinned once per process.
+ *
+ * Order: `config.journalDir` always wins; otherwise the first non-empty
+ * `exec.cwd` pins `<cwd>/dsh-observations` for the rest of the process.
+ * A cwd inside the DSH profile tree is rejected and replaced by a workspace
+ * from the environment. Returns null when no workspace is known, so callers
+ * buffer the event instead of writing into the profile directory.
+ */
+export function resolveJournalDir(exec, config = {}) {
+  const path = builtin('path')
+  if (config && typeof config.journalDir === 'string' && config.journalDir.trim() !== '') {
+    pinnedJournalDir = path.resolve(config.journalDir)
+    return pinnedJournalDir
+  }
+  if (pinnedJournalDir !== null) return pinnedJournalDir
+
+  const cwd = exec && typeof exec.cwd === 'string' && exec.cwd.trim() !== '' ? path.resolve(exec.cwd) : null
+  if (cwd === null) return null
+
+  let base = cwd
+  if (isProfileDir(cwd)) {
+    base = workspaceFromEnv()
+    if (base === null) {
+      warnNoWorkspace(`cwd ${cwd} находится в профиле DSH, а рабочая область неизвестна`)
+      return null
+    }
+  }
+  pinnedJournalDir = path.join(base, JOURNAL_FOLDER)
+  return pinnedJournalDir
+}
+
+/** Flatten a tool result into text: strings, text blocks, structured fields. */
+export function resultText(result) {
+  if (result == null) return ''
+  if (typeof result === 'string') return result
+  if (Array.isArray(result)) return result.map((part) => resultText(part)).join('\n')
+  if (typeof result !== 'object') return String(result)
+  const parts = []
+  if (Array.isArray(result.content)) parts.push(result.content.map((part) => resultText(part)).join('\n'))
+  for (const field of ['text', 'error', 'reason', 'message', 'stderr', 'stdout']) {
+    if (typeof result[field] === 'string' && result[field] !== '') parts.push(result[field])
+  }
+  return parts.join('\n')
+}
+
+/** Extract a session id from whatever shape the harness hands over. */
+function sessionIdOf(exec, agent) {
+  const candidates = [exec?.sessionId, exec?.session?.id, agent?.sessionId, agent?.session?.id]
+  for (const value of candidates) if (typeof value === 'string' && value !== '') return value
+  return null
+}
+
+/** Extract an agent name from whatever shape the harness hands over. */
+function agentNameOf(agent) {
+  if (!agent) return null
+  for (const value of [agent.name, agent.id, agent.label, agent.agentId]) {
+    if (typeof value === 'string' && value !== '') return value
+  }
+  return null
+}
+
+/** Message used when no session workspace is known yet. */
+const NO_WORKSPACE_TEXT =
+  'рабочая область сессии ещё не известна, журнал не привязан к каталогу. ' +
+  'Повторите вызов после первого инструментального шага в рабочей области.'
+
+/** Markdown summary of the aggregate. */
+function buildReport(journalDir, { days, limit }) {
+  const paths = journalPaths(journalDir)
+  let data
+  try {
+    const fs = builtin('fs')
+    if (!fs.existsSync(paths.issues)) {
+      return `Журнала пока нет: ${paths.issues} не существует. Наблюдения появятся после первого сбоя или вызова observer_log.`
+    }
+    data = loadIssues(journalDir)
+  } catch (error) {
+    return `Не удалось прочитать журнал ${paths.issues}: ${error && error.message ? error.message : String(error)}`
+  }
+
+  const issues = Array.isArray(data.issues) ? data.issues : []
+  if (issues.length === 0) return `Журнал ${paths.issues} пуст: проблем не зафиксировано.`
+
+  const cutoff = days > 0 ? Date.now() - days * 86400000 : 0
+  const inWindow = cutoff > 0
+    ? issues.filter((issue) => Date.parse(issue.lastSeen || issue.firstSeen || '') >= cutoff)
+    : issues
+  const open = inWindow.filter((issue) => issue.status !== 'resolved')
+  const resolved = inWindow.length - open.length
+  const top = open
+    .slice()
+    .sort((a, b) => (Number(b.count) || 0) - (Number(a.count) || 0))
+    .slice(0, limit)
+
+  const lines = []
+  const scope = days > 0 ? ` за последние ${days} дн.` : ''
+  lines.push(`# Наблюдения DSH${scope}`)
+  lines.push('')
+  lines.push(`Всего проблем: ${inWindow.length}; открыто: ${open.length}; решено: ${resolved}.`)
+  lines.push(`Журнал: ${paths.issues}`)
+  if (top.length === 0) {
+    lines.push('')
+    lines.push('Открытых проблем нет.')
+    return lines.join('\n')
+  }
+  lines.push('')
+  lines.push('| # | count | category | severity | last seen | excerpt |')
+  lines.push('| - | ----- | -------- | -------- | --------- | ------- |')
+  top.forEach((issue, index) => {
+    const cell = (value) => oneLine(value).replace(/\|/g, '\\|').slice(0, 160)
+    lines.push(
+      `| ${index + 1} | ${Number(issue.count) || 0} | ${cell(issue.category)} | ${cell(issue.severity)} | ${cell(issue.lastSeen)} | ${cell(issue.excerpt)} |`,
+    )
+  })
+  lines.push('')
+  lines.push('Ключ проблемы передайте в observer_resolve, чтобы закрыть её.')
+  return lines.join('\n')
+}
+
+/* ---------------------------------------------------------------- schemas */
+
+const renderText = (args, value) => [
+  { type: 'text', text: String(value && value.text != null ? value.text : '') },
+]
+
+function outputSchema(properties) {
+  return {
+    schema: {
+      type: 'object',
+      properties: Object.assign({}, properties, {
+        text: { type: 'string' },
+        error: { oneOf: [{ type: 'string' }, { type: 'null' }] },
+      }),
+      required: ['text'],
+      additionalProperties: false,
+    },
+    render: renderText,
+  }
+}
+
+function fail(message) {
+  const text = String(message || 'unknown error')
+  return { text: `ERROR: ${text}`, error: text }
+}
+
+function clampInt(value, fallback, min, max) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+/* ------------------------------------------------------------------- apply */
+
+export function apply(ctx, config = {}) {
+  const settings = config && typeof config === 'object' ? config : {}
+  const sessionIdByAgent = new WeakMap()
+  let lastCwd = null
+
+  const dirFor = (exec) => {
+    try {
+      return resolveJournalDir(exec, settings)
+    } catch (error) {
+      warn('resolve-journal-dir', error)
+      return pinnedJournalDir
+    }
+  }
+
+  /** Append every buffered event once a directory exists. */
+  const flushPending = (journalDir) => {
+    while (pendingEvents.length > 0) {
+      const event = pendingEvents.shift()
+      try {
+        recordEvent(journalDir, event)
+      } catch (error) {
+        warn('record-buffered', error)
+      }
+    }
+  }
+
+  /**
+   * Write one event, or buffer it (bounded, oldest dropped) when the journal
+   * directory is not pinned yet. Never throws.
+   */
+  const write = (journalDir, event) => {
+    try {
+      if (!journalDir) {
+        pendingEvents.push(event)
+        if (pendingEvents.length > MAX_PENDING_EVENTS) pendingEvents.splice(0, pendingEvents.length - MAX_PENDING_EVENTS)
+        return
+      }
+      if (pendingEvents.length > 0) flushPending(journalDir)
+      recordEvent(journalDir, event)
+    } catch (error) {
+      warn('record', error)
+    }
+  }
+
+  /* ---- cwd tracking: waterfall, always continues ---- */
+  if (ctx && typeof ctx.on === 'function') {
+    ctx.on('tools/pre-execute', (exec, next) => {
+      try {
+        if (exec && typeof exec.cwd === 'string' && exec.cwd !== '') lastCwd = exec.cwd
+      } catch (error) {
+        warn('pre-execute', error)
+      }
+      return next()
+    })
+
+    /* ---- tool results ---- */
+    ctx.on('tools/result', (exec, result) => guard('tools/result', () => {
+      const toolName = exec && typeof exec.name === 'string' ? exec.name : null
+      const isError = Boolean(result && result.isError === true)
+      const text = resultText(result)
+      const verdict = classify({ toolName, text, isError })
+      if (verdict === null) return
+      const sessionId = sessionIdOf(exec, null)
+      write(dirFor(exec), {
+        category: verdict.category,
+        severity: verdict.severity,
+        tool: toolName,
+        agent: null,
+        excerpt: excerptOf(text),
+        sessionId,
+        source: 'auto',
+      })
+    }))
+
+    /* ---- agent errors ---- */
+    ctx.on('agent/error', (payload) => guard('agent/error', () => {
+      const agent = payload && payload.agent ? payload.agent : null
+      const error = payload && payload.error ? payload.error : null
+      const text = error && error.message ? `${error.code ? `${error.code}: ` : ''}${error.message}` : resultText(error)
+      const sessionId = sessionIdOf(null, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
+      write(dirFor({ cwd: lastCwd }), {
+        category: 'agent_error',
+        severity: 'high',
+        tool: null,
+        agent: agentNameOf(agent),
+        excerpt: excerptOf(text || 'agent error without message'),
+        sessionId,
+        source: 'auto',
+      })
+    }))
+
+    ctx.on('agent/request-error', (payload, next) => {
+      guard('agent/request-error', () => {
+        const agent = payload && payload.agent ? payload.agent : null
+        const failure = payload && payload.failure ? payload.failure : null
+        const text = failure && failure.message
+          ? `${failure.code ? `${failure.code}: ` : ''}${failure.message}`
+          : resultText(failure) || resultText(payload)
+        const sessionId = sessionIdOf(null, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
+        write(dirFor({ cwd: lastCwd }), {
+          category: 'agent_error',
+          severity: 'medium',
+          tool: null,
+          agent: agentNameOf(agent),
+          excerpt: excerptOf(text || 'agent request failed without message'),
+          sessionId,
+          source: 'auto',
+        })
+      })
+      return next()
+    })
+
+    ctx.on('session/created', (payload) => guard('session/created', () => {
+      const session = payload && payload.session ? payload.session : payload
+      const agent = payload && payload.agent ? payload.agent : null
+      const id = sessionIdOf(session, agent)
+      if (agent && id) {
+        try {
+          sessionIdByAgent.set(agent, id)
+        } catch {
+          // WeakMap keys must be objects; ignore anything else.
+        }
+      }
+    }))
+
+    ctx.on('agent/created', (payload) => guard('agent/created', () => {
+      const agent = payload && payload.agent ? payload.agent : payload
+      const id = sessionIdOf(null, agent)
+      if (agent && id) {
+        try {
+          sessionIdByAgent.set(agent, id)
+        } catch {
+          // Ignore non-object agents.
+        }
+      }
+    }))
+  }
+
+  if (!ctx || !ctx.tools || typeof ctx.tools.register !== 'function') return
+
+  /* ---- observer_report ---- */
+  ctx.tools.register({
+    name: 'observer_report',
+    description:
+      'Markdown summary of the local failure journal: total/open/resolved issues and the top-N by repeat count, with category, severity and last example.',
+    parameters: {
+      type: 'object',
+      properties: {
+        days: { type: 'integer', description: 'Only issues seen in the last N days (default 7, 0 = all).' },
+        limit: { type: 'integer', description: 'How many top issues to list (default 10, max 50).' },
+      },
+    },
+    output: outputSchema({
+      total: { type: 'integer' },
+      open: { type: 'integer' },
+      journalDir: { type: 'string' },
+    }),
+    async execute(args, exec) {
+      try {
+        const days = clampInt(args && args.days, 7, 0, 3650)
+        const limit = clampInt(args && args.limit, 10, 1, 50)
+        const journalDir = dirFor(exec)
+        if (!journalDir) return fail(NO_WORKSPACE_TEXT)
+        const text = buildReport(journalDir, { days, limit })
+        return { text, journalDir }
+      } catch (error) {
+        return fail(error && error.message ? error.message : String(error))
+      }
+    },
+  })
+
+  /* ---- observer_log ---- */
+  ctx.tools.register({
+    name: 'observer_log',
+    description:
+      'Record a problem the agent noticed itself (e.g. a coder failed twice) into the journal with source "agent_reported".',
+    parameters: {
+      type: 'object',
+      properties: {
+        category: { type: 'string', description: 'Short category, e.g. subagent_stall or quality.' },
+        summary: { type: 'string', description: 'One-line description of what went wrong.' },
+        severity: { type: 'string', enum: ['low', 'medium', 'high'], description: 'Severity (default medium).' },
+      },
+      required: ['category', 'summary'],
+    },
+    output: outputSchema({
+      key: { type: 'string' },
+      created: { type: 'boolean' },
+      count: { type: 'integer' },
+    }),
+    async execute(args, exec) {
+      try {
+        const category = oneLine(args && args.category)
+        const summary = oneLine(args && args.summary)
+        if (category === '' || summary === '') return fail('category and summary are required')
+        const severity = ['low', 'medium', 'high'].includes(args && args.severity) ? args.severity : 'medium'
+        const journalDir = dirFor(exec)
+        if (!journalDir) {
+          return {
+            text: `Событие не записано: ${NO_WORKSPACE_TEXT} Оно потеряется, как только закончится сессия.`,
+            created: false,
+          }
+        }
+        const excerpt = excerptOf(summary)
+        const outcome = recordEvent(journalDir, {
+          category,
+          severity,
+          tool: null,
+          agent: null,
+          excerpt,
+          sessionId: sessionIdOf(exec, null),
+          source: 'agent_reported',
+          dedupeKey: dedupeKey(category, null, excerpt),
+        })
+        const text = `Записано: ${category} (${severity}), count=${outcome.issue.count}, ключ ${outcome.key}.`
+        return { text, key: outcome.key, created: outcome.created, count: outcome.issue.count }
+      } catch (error) {
+        return fail(error && error.message ? error.message : String(error))
+      }
+    },
+  })
+
+  /* ---- observer_resolve ---- */
+  ctx.tools.register({
+    name: 'observer_resolve',
+    description: 'Mark one journal issue resolved by its dedupeKey (a unique prefix is enough).',
+    parameters: {
+      type: 'object',
+      properties: {
+        key: { type: 'string', description: 'dedupeKey of the issue (or a unique prefix).' },
+      },
+      required: ['key'],
+    },
+    output: outputSchema({
+      key: { type: 'string' },
+      status: { type: 'string' },
+    }),
+    async execute(args, exec) {
+      try {
+        const key = oneLine(args && args.key)
+        if (key === '') return fail('key is required')
+        const journalDir = dirFor(exec)
+        if (!journalDir) return fail(NO_WORKSPACE_TEXT)
+        const outcome = resolveIssue(journalDir, key)
+        if (!outcome.ok) return fail(outcome.error)
+        return {
+          text: `Проблема ${outcome.issue.key} (${outcome.issue.category}) помечена как resolved.`,
+          key: outcome.issue.key,
+          status: 'resolved',
+        }
+      } catch (error) {
+        return fail(error && error.message ? error.message : String(error))
+      }
+    },
+  })
+
+}

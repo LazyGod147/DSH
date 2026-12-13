@@ -219,6 +219,17 @@
                     provider: closerouter
                     model: anthropic/claude-opus-5.5
                     maxTokens: 8000
+              - id: delegate-observer
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_observer
+                  description: "Наблюдатель за сбоями: разбирает журнал проблем DSH и агентов, даёт отчёт и рекомендации."
+                  agentPreset: dev-observer
+                  agentOptions:
+                    provider: closerouter
+                    model: deepseek/deepseek-v4.1-flash
+                    maxTokens: 16000
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
@@ -784,8 +795,100 @@
                     provider: closerouter
                     model: anthropic/claude-opus-5.5
                     maxTokens: 8000
+              - id: delegate-observer
+                name: '@deepseek-ai/dsh-tool-subagent'
+                config:
+                  provider: spawn
+                  toolName: delegate_observer
+                  description: "Наблюдатель за сбоями: разбирает журнал проблем DSH и агентов, даёт отчёт и рекомендации."
+                  agentPreset: dev-observer
+                  agentOptions:
+                    provider: closerouter
+                    model: deepseek/deepseek-v4.1-flash
+                    maxTokens: 16000
               - id: tool-subagent-fork
                 name: '@deepseek-ai/dsh-tool-subagent'
                 config:
                   provider: fork
                   toolName: subagent_fork
+
+    # Observer: never does the work. It reads the DSH/agent failure log, groups
+    # problems, and writes a digest report. Read-only tools, no delegation.
+    - id: preset-dev-observer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dev-observer
+        name: Dev Observer
+        description: "Наблюдатель: не выполняет работу, ведёт журнал сбоев DSH и проблем агентов, готовит отчёт-дайджест."
+        order: 60
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: |
+                Ты — наблюдатель, а не исполнитель. Ты никогда не пишешь и не правишь рабочий код, не запускаешь тяжёлые команды, не делегируешь реализацию. Твоя работа: собирать и разбирать сбои DSH и проблемы агентов, вести журнал и давать короткие отчёты.
+
+                Поток работы:
+                1. Вызови observer_report за нужный период.
+                2. При необходимости добери факты через session_search по каталогу сессий.
+                3. Сгруппируй проблемы, отдели повторяющиеся от разовых.
+                4. Каждый пункт отнеси к одному из адресатов: баг харнесса DSH / ошибка агента или промпта / окружение и права / перерасход бюджета / ошибка конфигурации.
+                5. Для каждой проблемы предложи конкретное действие, без общих слов.
+
+                Всегда различай: количество повторов, когда впервые и в последний раз, где именно проявилось.
+              suffix: |
+                ## Отчёт
+                Отчёт пиши в файл dsh-observations\REPORT.md в рабочей области (markdown, разделы: Сводка за период, Топ повторяющихся, Новое, Уже решено, Рекомендуемые действия) и верни мне то же коротко в ответ.
+                Проблемы, которые я подтвердил как исправленные, помечай observer_resolve.
+
+                Стиль: по-русски, сжато, только факты из журнала, без выдумок. Если данных нет — скажи прямо.
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 24576
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+            config:
+              read: true
+              readImage: false
+              # write оставлен включённым: наблюдатель обязан уметь положить свой
+              # единственный артефакт — dsh-observations\REPORT.md. Правку кода и
+              # патчи он не делает, поэтому edit/applyPatch выключены.
+              write: true
+              edit: false
+              applyPatch: false
+              readLimit: 800
+              readMaxBytes: 32768
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
+          # ВНИМАНИЕ: @local/dsh-observer и @local/dsh-efficiency-tools НЕ перечисляем.
+          # Они уже смонтированы глобально через dsh.profile.bundles профиля. Дедупликации
+          # по имени пакета нет: повторное указание здесь инстанцирует плагин второй раз,
+          # и хуки tools/result, agent/error пишут каждое событие в журнал дважды.
+          # Инструменты observer_*/session_search приходят агенту из глобального слоя.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  thresholdRatio: 0.45
+                  headroomTokens: 32768
+                  retainTokens: 16000
+                  summarizationProvider: closerouter
+                  summarizationModel: deepseek/deepseek-v4.1-flash
+                  maxTokens: 6000
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+              - id: tool-result-pruner
+                name: '@deepseek-ai/dsh-compaction-tool-result-pruner'
+                config:
+                  thresholdChars: 6000
+                  headChars: 3000
+                  tailChars: 800

@@ -1,0 +1,73 @@
+# @local/dsh-observer
+
+Пассивный наблюдатель: сам ничего не делает, но фиксирует сбои и трения в локальный журнал.
+Работает только на хуках (`tools/result`, `agent/error`, `agent/request-error`,
+`session/created`, `agent/created`, `tools/pre-execute` — последний нужен лишь для `cwd`).
+
+## Где журнал
+
+**Строго в рабочей области сессии:** `<рабочая-область>/dsh-observations/`
+(либо `config.journalDir`, если задан явно — он имеет приоритет всегда).
+
+Каталог **пинится один раз за процесс** по первому непустому `cwd` инструментального вызова;
+все последующие события, включая `agent/error` и `agent/request-error` без `cwd`, пишутся туда же.
+`process.cwd()` хоста как fallback НЕ используется, поэтому журнал не попадает в каталог профиля.
+
+Правила выбора каталога:
+
+1. `config.journalDir` — всегда;
+2. уже запиненный каталог;
+3. `<exec.cwd>/dsh-observations` — и он пинится;
+4. `cwd` внутри `<DSH_HOME>\profiles\` (`DSH_HOME`, иначе `%USERPROFILE%\.dsh`) — **недопустим**:
+   берётся `DSH_SESSION_WORKSPACE` или `DSH_WORKSPACE`;
+5. иначе каталога нет: событие кладётся в буфер в памяти (до 200 записей, старые отбрасываются)
+   и проигрывается при первой успешной привязке. Если рабочая область так и не появилась —
+   плагин **молча ничего не пишет** (одно предупреждение в stderr), сессия не ломается.
+
+Файлы:
+
+- `journal.jsonl` — сырые события, append-only; при размере > 5 МБ ротируется в `journal.1.jsonl`;
+- `issues.json` — агрегат: одна запись на `dedupeKey`, счётчик `count`, `status`, `firstSeen`/`lastSeen`.
+
+`dedupeKey` = sha256 от `category + tool + нормализованный excerpt` (нижний регистр, без цифр, hex,
+путей и длинных id). Запись в `issues.json` атомарная (`.tmp` → `rename`).
+
+## Категории (classifier v2)
+
+**Содержимое текстовых инструментов не классифицируется.** `read`, `read_image`, `glob`, `grep`,
+`repo_map`, `session_search`, `todo_write`, `ask_user_question`, `web_search`, `web_fetch`,
+`list_agents`, `observer_report`, `observer_log`, `observer_resolve`, `send_message`, `job_output`,
+`job_list` возвращают ДАННЫЕ: прочитанный файл, где встречается слово `timeout`, `plugin` или
+`Traceback`, сбоем не считается. Для них единственный возможный вердикт — `tool_error` (low) и
+только при явном `isError === true` от harness.
+
+Текстовые правила применяются только к исполняющим инструментам (`pwsh`, `bash`, `run_script`,
+`run_command`, `shell`, `exec`), к инструментам ожидания (`wait_*`, `delegate*`, `job_*`, `agent_*`
+— только правило простоя) и к `closerouter_*` (только правило бюджета). Всё остальное без
+`isError` даёт `null`. Правила требуют **жёстких сигнатур**, а не общих слов:
+
+| категория | сигнатуры (жёсткие) | где применяется |
+| --------- | ------------------- | --------------- |
+| `sandbox_denied` (high) | `sandbox: file access denied`, `permission denied`, `отказано в доступе`, `errno 13`, `EACCES`, `EPERM` | exec |
+| `command_missing` (medium) | `CommandNotFoundException`, `не распознано как имя командлета`, `is not recognized as`, `command not found`, `no such file or directory` + имя исполняемого файла | exec |
+| `config_error` (high/medium) | `Duplicate agent preset`, `Unknown model`, `MODEL_NOT_FOUND`, `Cannot find module`, `ERR_MODULE_NOT_FOUND`, `Cannot resolve`, `ModuleNotFoundError` | exec |
+| `budget` (high) | `insufficient`, `not enough credit`, `quota exceeded`, `402`, `429` | только `closerouter_*` |
+| `command_failed` (medium) | ненулевой код (`exit code: N`, `exited with code N`, `exit status N`, `[exit code: N]`) **И** полезная нагрузка (`Traceback (most recent call last)`, `error:`, `fatal:`, `unhandled`, `exception`, `throw`, непустой `--- stderr ---`). Листинги (`=== ` + таблица `---- `) игнорируются | exec |
+| `subagent_stall` (medium) | `timed out`, `timeout expired`, `not finished`, `still running`, `всё ещё работает`, `перезапуск`, `restarted`, `did not complete` | только wait/delegate/job/agent |
+| `agent_error` (high/medium) | события `agent/error`, `agent/request-error` | хуки |
+| `tool_error` (low) | fallback: `isError === true`, ни одно правило не сработало | любой инструмент |
+
+Порядок проверки: исключения по инструменту → `sandbox_denied` → `command_missing` →
+`config_error` → `budget` → `command_failed` → `subagent_stall` → `tool_error`.
+Убраны общие триггеры `plugin`, `cannot load`, `error`, `balance`, `не найдено`.
+
+## Инструменты
+
+- `observer_report` — `{days?, limit?}`: markdown-сводка (всего / открыто / решено, топ по `count`).
+- `observer_log` — `{category, summary, severity?}`: записать проблему, замеченную агентом (`source: 'agent_reported'`).
+- `observer_resolve` — `{key}`: пометить проблему решённой (`status: 'resolved'`, `resolvedAt`); принимает и уникальный префикс ключа.
+
+Ключ проблемы берётся из колонки `count`/`excerpt` отчёта — точнее, из `issues.json` (`key`).
+Любая ошибка плагина пишется в stderr и никогда не ломает сессию.
+
+Тесты: `node test.mjs` (без зависимостей, всё во временном каталоге).

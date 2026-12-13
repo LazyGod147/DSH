@@ -1,0 +1,5 @@
+# Observer: records failures and frictions into a local journal without doing any work itself.
+- insert:
+    - id: observer
+      name: '@local/dsh-observer'
+      config: {}
