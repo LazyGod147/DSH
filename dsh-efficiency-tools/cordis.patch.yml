@@ -1,0 +1,8 @@
+# Efficiency tools: batch file reads, direct script execution, session search, repo map.
+- insert:
+    - id: efficiency-tools
+      name: '@local/dsh-efficiency-tools'
+      config:
+        maxBatchFiles: 25
+        maxBatchBytes: 2000000
+        sessionRoot: ''

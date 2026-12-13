@@ -7,6 +7,8 @@
  * harness credential store or the launching environment.
  */
 
+import { createRequire } from 'node:module'
+
 export const name = 'closerouter-billing'
 
 export const inject = ['tools', 'connection']
@@ -22,6 +24,12 @@ const FLAT_PRICE_KEYS = { usd_per_image: 'image', usd_per_second: 'second' }
 /** Provider id under which this gateway is configured in the DSH model config. */
 const HARNESS_PROVIDER_ID = 'closerouter'
 const ANNOTATE_CONCURRENCY = 8
+
+/**
+ * The wait-timeout guard is plain CommonJS so it stays free of DSH imports and
+ * can be unit-tested by bare node; this package itself is ESM.
+ */
+const waitTimeoutGuard = createRequire(import.meta.url)('./wait-timeout-guard/wait-timeout-guard.js')
 
 const DEFAULT_GUARD_TOOLS = [
   'subagent',
@@ -425,6 +433,13 @@ export function apply(ctx, config = {}) {
     guardTools: Array.isArray(config.guardTools) && config.guardTools.length > 0
       ? config.guardTools.filter((entry) => typeof entry === 'string')
       : DEFAULT_GUARD_TOOLS,
+    waitTimeoutGuardEnabled: config.waitTimeoutGuard !== false,
+    waitTimeoutMaxMs:
+      typeof config.waitTimeoutMaxMs === 'number'
+      && Number.isFinite(config.waitTimeoutMaxMs)
+      && config.waitTimeoutMaxMs > 0
+        ? config.waitTimeoutMaxMs
+        : waitTimeoutGuard.DEFAULT_MAX_WAIT_TIMEOUT_MS,
   }
 
   const reader = createReader(ctx, options)
@@ -647,11 +662,25 @@ export function apply(ctx, config = {}) {
     },
   })
 
+  // Registered first and in its own listener so it never reaches into the
+  // balance guard below: a throw here is swallowed and the chain continues.
+  if (options.waitTimeoutGuardEnabled) {
+    ctx.on('tools/pre-execute', async (exec, next) => {
+      try {
+        const verdict = waitTimeoutGuard.checkWaitTimeout(exec, options.waitTimeoutMaxMs)
+        if (verdict !== null && verdict !== undefined) return verdict
+      } catch {
+        // A guard failure never blocks or changes a tool call.
+      }
+      return next()
+    })
+  }
+
   // ---- low-balance guard on delegation ----------------------------------
   if (options.guardEnabled) {
     ctx.on('tools/pre-execute', async (exec, next) => {
-      if (!options.guardTools.includes(exec.name)) return next()
       try {
+        if (!options.guardTools.includes(exec.name)) return next()
         const snapshot = await reader.fetchCredits(false)
         if (snapshot.balanceUsd !== undefined && snapshot.balanceUsd <= options.stopBalanceUsd) {
           return {

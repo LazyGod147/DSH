@@ -9,3 +9,6 @@
         # Delegation is blocked at or below this balance. Set guardEnabled: false to disable.
         stopBalanceUsd: 0.25
         guardEnabled: true
+        # механически отклонять wait_agent с timeout_ms больше лимита (защита от простоя)
+        waitTimeoutGuard: true
+        waitTimeoutMaxMs: 60000
