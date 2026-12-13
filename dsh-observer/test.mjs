@@ -11,6 +11,7 @@ import path from 'node:path'
 import {
   MAX_PENDING_EVENTS,
   apply,
+  createStuckTracker,
   name as pluginName,
   inject,
   isProfileDir,
@@ -18,9 +19,22 @@ import {
   pinnedDir,
   pinnedWorkspace,
   resetJournalState,
+  resetNotifyState,
   resolveJournalDir,
   resultText,
+  rootSession,
+  stuckReasons,
 } from './index.js'
+import {
+  buildNotice,
+  deliverNotice,
+  emptyNotifications,
+  loadNotifications,
+  markNotified,
+  notificationPaths,
+  saveNotifications,
+  shouldNotify,
+} from './notify.js'
 import { classify } from './classifier.js'
 import {
   JOURNAL_MAX_BYTES,
@@ -1165,6 +1179,204 @@ await run('report: real dump with one open and one resolved problem', async () =
   console.log('\n----- REPORT.md dump (real file from the test) -----')
   console.log(text)
   console.log('----- end of dump -----\n')
+})
+
+/* ------------------------------------------------------- chat notifications */
+
+/**
+ * Plugin instance whose ctx also carries the `agents` service (a chat delivery
+ * target) and a `get(name)` lookup, exactly as the DSH context exposes them.
+ */
+function mountNotify(journalDir, { config = {}, followup = null } = {}) {
+  resetJournalState()
+  resetNotifyState()
+  const registry = []
+  const events = new Map()
+  const delivered = []
+  const agents = new Map()
+  agents.set('root', {
+    async followup(message) {
+      if (followup) return followup(message, delivered)
+      delivered.push(message)
+    },
+  })
+  const services = { agents }
+  const ctx = {
+    on(event, handler) {
+      const list = events.get(event) || []
+      list.push(handler)
+      events.set(event, list)
+    },
+    tools: { register: (definition) => registry.push(definition) },
+    agents,
+    get(name) {
+      return services[name]
+    },
+  }
+  apply(ctx, { ...(journalDir ? { journalDir } : {}), ...config })
+  const tools = new Map(registry.map((definition) => [definition.name, definition]))
+  return { tools, events, delivered, agents, services }
+}
+
+/** The root session is the one without `header.parentSession`. */
+function fakeChildSession(id, cwd, parent) {
+  return { id, header: { id, cwd, parentSession: parent }, seq: 0 }
+}
+
+await run('notify: buildNotice keeps the summary within 120 chars', () => {
+  const notice = buildNotice({ type: 'issue', category: 'command_failed', severity: 'high', tool: 'run_script', excerpt: 'x'.repeat(400) })
+  assert(notice.key === 'issue:command_failed', notice.key)
+  assert(notice.summary.length <= 120, `summary ${notice.summary.length}`)
+  assert(!notice.summary.includes('\n'), 'summary is one line')
+  assert(notice.text.includes('Что делать:'), notice.text)
+  const stuck = buildNotice({ type: 'stuck', sessionId: 's1', reason: 'too-many-calls', calls: 61, errors: 4 })
+  assert(stuck.key === 'stuck:s1:too-many-calls', stuck.key)
+  assert(stuck.text.includes('буксует') && stuck.text.includes('61'), stuck.text)
+  assert(stuck.summary.length <= 120, 'stuck summary capped')
+})
+
+await run('notify: registry dedupes by key and survives a corrupt file', () => {
+  const dir = tmpDir()
+  const empty = emptyNotifications()
+  assert(shouldNotify('issue:budget', empty, { now: Date.now() }), 'first time')
+  const marked = markNotified(empty, 'issue:budget', Date.parse('2026-01-01T00:00:00.000Z'))
+  assert(marked.sent['issue:budget'].at === '2026-01-01T00:00:00.000Z', 'at recorded')
+  assert(!shouldNotify('issue:budget', marked, { now: Date.now() }), 'second time suppressed')
+  saveNotifications(dir, marked)
+  assert(shouldNotify('issue:budget', loadNotifications(dir), { now: Date.now() }) === false, 'persisted')
+  fs.writeFileSync(notificationPaths(dir).notifications, '{ broken', 'utf8')
+  assert(loadNotifications(dir).sent && Object.keys(loadNotifications(dir).sent).length === 0, 'corrupt -> empty')
+})
+
+await run('notify: a new category is delivered once, a repeat is not', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const result = local.events.get('tools/result')[0]
+  const agent = fakeAgent('root', dir)
+  await result(fakeExec('pwsh', agent), { isError: true, text: '[sandbox: file access denied under workspace-write mode]' })
+  assert(local.delivered.length === 1, `one notice, got ${local.delivered.length}`)
+  await result(fakeExec('pwsh', agent), { isError: true, text: '[sandbox: file access denied under workspace-write mode]' })
+  assert(local.delivered.length === 1, `no second notice, got ${local.delivered.length}`)
+  const sent = loadNotifications(path.join(dir, 'dsh-observations')).sent
+  assert(Object.keys(sent).includes('issue:sandbox_denied'), `registry key, got ${Object.keys(sent).join(',')}`)
+})
+
+await run('notify: followup receives a schedule/notice message with a short summary', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  await local.events.get('tools/result')[0](
+    fakeExec('pwsh', fakeAgent('root', dir)),
+    { isError: true, text: 'CommandNotFoundException: pnpm' },
+  )
+  const message = local.delivered[0]
+  assert(message && message.role === 'user', 'user role')
+  assert(message.source.kind === 'schedule' && message.source.form === 'notice', `source ${JSON.stringify(message.source)}`)
+  assert(typeof message.source.summary === 'string' && message.source.summary.length <= 120, 'summary length')
+  assert(Array.isArray(message.content) && message.content[0].type === 'text', 'text content')
+  assert(message.content[0].text.includes('command_missing'), message.content[0].text)
+  assert(typeof message.id === 'string' && message.id !== '', 'id')
+})
+
+await run('notify: deliverNotice returns false and never throws without an agent', async () => {
+  const ctx = { get: () => ({ get: () => undefined }) }
+  assert((await deliverNotice(ctx, 'ghost', { text: 'x', summary: 'x' })) === false, 'undefined agent')
+  const throwing = { get: () => ({ get: () => ({ followup: async () => { throw new Error('boom') } }) }) }
+  assert((await deliverNotice(throwing, 'root', { text: 'x', summary: 'x' })) === false, 'throwing followup')
+  assert((await deliverNotice({}, 'root', { text: 'x', summary: 'x' })) === false, 'no service at all')
+  assert((await deliverNotice({ get: () => ({ get: () => ({ followup: async () => {} }) }) }, null, { text: 'x' })) === false, 'no session')
+})
+
+await run('notify: no createUserMessage factory -> message is built by hand and still delivered', async () => {
+  const ctx = { get: () => ({ get: () => ({ followup: async () => {} }) }) }
+  let seen = null
+  const withFollowup = {
+    get: () => ({ get: () => ({ followup: async (message) => { seen = message } }) }),
+  }
+  assert((await deliverNotice(ctx, 'root', { text: 'ручной', summary: 'ручной' })) === true, 'delivered')
+  assert((await deliverNotice(withFollowup, 'root', { text: 'ручной', summary: 'ручной' })) === true, 'delivered 2')
+  assert(seen.source.kind === 'schedule' && seen.source.form === 'notice', 'manual source')
+  assert(seen.content[0].text === 'ручной', 'manual text')
+})
+
+await run('notify: a notice without a known root session is not sent', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  // No session/created: the root session is unknown.
+  await local.events.get('tools/result')[0](fakeExec('pwsh', fakeAgent('s1', dir)), { isError: true, text: 'CommandNotFoundException' })
+  assert(local.delivered.length === 0, `nothing delivered, got ${local.delivered.length}`)
+  assert(loadIssues(path.join(dir, 'dsh-observations')).issues.length === 1, 'journal still written')
+})
+
+await run('notify: notify=false disables every notice', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined, { config: { notify: false } })
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const agent = fakeAgent('root', dir)
+  const result = local.events.get('tools/result')[0]
+  await result(fakeExec('pwsh', agent), { isError: true, text: 'CommandNotFoundException' })
+  for (let i = 0; i < 70; i += 1) await result(fakeExec('read', agent), { text: 'ok' })
+  assert(local.delivered.length === 0, `no notices, got ${local.delivered.length}`)
+  assert(!fs.existsSync(notificationPaths(path.join(dir, 'dsh-observations')).notifications), 'no registry written')
+})
+
+await run('notify: a child session reports into the root session chat', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  local.events.get('session/created')[0](fakeChildSession('child', dir, 'root'))
+  await local.events.get('tools/result')[0](fakeExec('pwsh', fakeAgent('child', dir)), { isError: true, text: 'CommandNotFoundException' })
+  assert(local.delivered.length === 1, 'delivered')
+  assert(rootSession() === 'root', `root kept, got ${rootSession()}`)
+})
+
+await run('notify: stuck too-many-calls fires once at 60 calls, the 61st adds nothing', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const agent = fakeAgent('root', dir)
+  const result = local.events.get('tools/result')[0]
+  for (let i = 0; i < 60; i += 1) await result(fakeExec('read', agent), { text: 'ok' })
+  assert(local.delivered.length === 0, `60 calls is not yet too many, got ${local.delivered.length}`)
+  await result(fakeExec('read', agent), { text: 'ok' })
+  const stuck = local.delivered.filter((message) => message.source.summary.includes('буксует'))
+  assert(stuck.length === 1, `one stuck notice, got ${stuck.length}`)
+  assert(loadNotifications(path.join(dir, 'dsh-observations')).sent['stuck:root:too-many-calls'], 'registry key')
+  await result(fakeExec('read', agent), { text: 'ok' })
+  const again = local.delivered.filter((message) => message.source.summary.includes('буксует'))
+  assert(again.length === 1, `61st call adds nothing, got ${again.length}`)
+})
+
+await run('notify: stuck retry-loop after three identical failing calls', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const agent = fakeAgent('root', dir)
+  const exec = { ...fakeExec('pwsh', agent), arguments: { command: 'pnpm build' } }
+  const result = local.events.get('tools/result')[0]
+  await result(exec, { isError: true, text: 'CommandNotFoundException: pnpm' })
+  await result(exec, { isError: true, text: 'CommandNotFoundException: pnpm' })
+  assert(!loadNotifications(path.join(dir, 'dsh-observations')).sent['stuck:root:retry-loop'], 'two is not enough')
+  await result(exec, { isError: true, text: 'CommandNotFoundException: pnpm' })
+  assert(loadNotifications(path.join(dir, 'dsh-observations')).sent['stuck:root:retry-loop'], 'third fires')
+})
+
+await run('notify: stuck too-long after 21 minutes from the first call', async () => {
+  const dir = tmpDir()
+  const local = mountNotify(undefined)
+  local.events.get('session/created')[0](fakeSession('root', dir))
+  const tracker = createStuckTracker()
+  const start = Date.parse('2026-01-01T00:00:00.000Z')
+  const state = tracker.record({ sessionId: 'root', tool: 'read', args: {}, isError: false, now: start })
+  assert(stuckReasons(state, { now: start + 20 * 60000 }).length === 0, '20 minutes is not yet too long')
+  const later = tracker.record({ sessionId: 'root', tool: 'read', args: {}, isError: false, now: start + 21 * 60000 })
+  const reasons = stuckReasons(later, { now: start + 21 * 60000 })
+  assert(reasons.some((entry) => entry.reason === 'too-long'), `too-long expected, got ${JSON.stringify(reasons)}`)
+  const notice = buildNotice({ type: 'stuck', sessionId: 'root', ...reasons.find((entry) => entry.reason === 'too-long') })
+  assert(notice.key === 'stuck:root:too-long' && notice.text.includes('21'), notice.text)
+  tracker.forget('root')
+  assert(tracker.size() === 0, 'state cleared on flush')
 })
 
 /* ---------------------------------------------------------------- teardown */

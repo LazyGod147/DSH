@@ -15,8 +15,19 @@
  */
 
 import { classify, excerptOf, oneLine } from './classifier.js'
-import { dedupeKey, journalPaths, loadIssues, recordEvent, resolveIssue } from './store.js'
+import { dedupeKey, journalPaths, loadIssues, normalizeForDedupe, recordEvent, resolveIssue } from './store.js'
 import { writeSessionReport } from './report.js'
+import {
+  REPEAT_THRESHOLD,
+  STUCK_MINUTES,
+  STUCK_TOOL_CALLS,
+  buildNotice,
+  deliverNotice,
+  loadNotifications,
+  markNotified,
+  saveNotifications,
+  shouldNotify,
+} from './notify.js'
 
 export const name = 'observer'
 
@@ -406,11 +417,131 @@ function clampInt(value, fallback, min, max) {
   return Math.min(max, Math.max(min, Math.trunc(n)))
 }
 
+/* ------------------------------------------------------------- stuck tracking */
+
+/** Root session id (the one the user watches); null until a session appears. */
+let rootSessionId = null
+
+/** Forget the remembered root session (tests and hot reloads). */
+export function resetNotifyState() {
+  rootSessionId = null
+}
+
+/** Remember the root session id; a child session never replaces it. */
+export function rememberRootSession(sessionId, parentSession) {
+  const id = typeof sessionId === 'string' && sessionId !== '' ? sessionId : null
+  if (id === null) return rootSessionId
+  const parent = typeof parentSession === 'string' && parentSession !== '' ? parentSession : null
+  if (parent === null) rootSessionId = id
+  else if (rootSessionId === null) rootSessionId = id
+  return rootSessionId
+}
+
+/** Current root session id, or null. */
+export function rootSession() {
+  return rootSessionId
+}
+
+/**
+ * Per-session accounting for the stuck detector: first and last tool call, the
+ * call and error counters, and the current run of identical failing calls.
+ */
+export function createStuckTracker() {
+  const sessions = new Map()
+  return {
+    /** Record one tool result; returns the reasons that fired, if any. */
+    record({ sessionId, tool, args, isError, now }) {
+      if (typeof sessionId !== 'string' || sessionId === '') return []
+      const stamp = Number.isFinite(now) ? now : Date.now()
+      let state = sessions.get(sessionId)
+      if (!state) {
+        state = { first: stamp, last: stamp, calls: 0, errors: 0, lastSignature: null, repeats: 0 }
+        sessions.set(sessionId, state)
+      }
+      state.last = stamp
+      state.calls += 1
+      if (isError) state.errors += 1
+      const signature = `${tool || '-'}|${normalizeForDedupe(typeof args === 'string' ? args : JSON.stringify(args ?? ''))}`
+      if (isError && signature === state.lastSignature) state.repeats += 1
+      else state.repeats = isError ? 1 : 0
+      state.lastSignature = signature
+      return state
+    },
+    /** Snapshot of one session, or null. */
+    get(sessionId) {
+      return sessions.get(sessionId) || null
+    },
+    /** Forget one session (called on `session/flush`). */
+    forget(sessionId) {
+      sessions.delete(sessionId)
+    },
+    /** Number of tracked sessions. */
+    size() {
+      return sessions.size
+    },
+  }
+}
+
+/**
+ * Reasons a session looks stuck. Pure: no I/O, no clock of its own.
+ *
+ * @returns {Array<{ reason: string, calls: number, errors: number, minutes: number, tool?: string, repeats?: number }>}
+ */
+export function stuckReasons(state, { tool = null, now = Date.now(), stuckToolCalls = STUCK_TOOL_CALLS, stuckMinutes = STUCK_MINUTES, repeatThreshold = REPEAT_THRESHOLD } = {}) {
+  if (!state || typeof state !== 'object') return []
+  const reasons = []
+  const base = { calls: Number(state.calls) || 0, errors: Number(state.errors) || 0 }
+  if (base.calls > stuckToolCalls) reasons.push({ reason: 'too-many-calls', ...base, minutes: 0 })
+  const minutes = Math.floor(((Number.isFinite(now) ? now : Date.now()) - (Number(state.first) || 0)) / 60000)
+  if (minutes > stuckMinutes) reasons.push({ reason: 'too-long', ...base, minutes })
+  if ((Number(state.repeats) || 0) >= repeatThreshold) {
+    reasons.push({ reason: 'retry-loop', ...base, minutes, tool, repeats: Number(state.repeats) || 0 })
+  }
+  return reasons
+}
+
 /* ------------------------------------------------------------------- apply */
 
 export function apply(ctx, config = {}) {
   const settings = config && typeof config === 'object' ? config : {}
   const sessionIdByAgent = new WeakMap()
+  const stuck = createStuckTracker()
+  const notifyOn = settings.notify !== false
+  const rootOnly = settings.notifyRootOnly !== false
+  const stuckToolCalls = clampInt(settings.stuckToolCalls, STUCK_TOOL_CALLS, 1, 100000)
+  const stuckMinutes = clampInt(settings.stuckMinutes, STUCK_MINUTES, 1, 100000)
+  const repeatThreshold = clampInt(settings.repeatThreshold, REPEAT_THRESHOLD, 2, 1000)
+
+  /**
+   * Announce one notice into the root session chat, at most once per key.
+   * Never throws: delivery failures only reach stderr.
+   */
+  const notify = async (journalDir, event) => {
+    if (!notifyOn) return false
+    try {
+      const notice = buildNotice(event)
+      const target = rootOnly ? rootSessionId : (event.sessionId || rootSessionId)
+      if (!target) {
+        warn('notify', new Error(`корневая сессия неизвестна, уведомление ${notice.key} не отправлено`))
+        return false
+      }
+      const registry = journalDir ? loadNotifications(journalDir) : { version: 1, sent: {} }
+      if (!shouldNotify(notice.key, registry)) return false
+      const delivered = await deliverNotice(ctx, target, { text: notice.text, summary: notice.summary })
+      if (!delivered) return false
+      if (journalDir) {
+        try {
+          saveNotifications(journalDir, markNotified(registry, notice.key))
+        } catch (error) {
+          warn('notify-registry', error)
+        }
+      }
+      return true
+    } catch (error) {
+      warn('notify', error)
+      return false
+    }
+  }
 
   const dirFor = (exec) => {
     try {
@@ -486,19 +617,42 @@ export function apply(ctx, config = {}) {
       const toolName = exec && typeof exec.name === 'string' ? exec.name : null
       const isError = Boolean(result && result.isError === true)
       const text = resultText(result)
-      const verdict = classify({ toolName, text, isError })
-      if (verdict === null) return
       const agent = exec && exec.agent ? exec.agent : null
       const sessionId = sessionIdOf(exec, agent) || (agent ? sessionIdByAgent.get(agent) || null : null)
-      write(await dirForEvent(exec), {
-        category: verdict.category,
-        severity: verdict.severity,
-        tool: toolName,
-        agent: agentNameOf(agent),
-        excerpt: excerptOf(text),
-        sessionId,
-        source: 'auto',
-      })
+      const journalDir = await dirForEvent(exec)
+      const verdict = classify({ toolName, text, isError })
+      if (verdict !== null) {
+        // "Never seen before" is decided BEFORE the event is written, so the
+        // notice fires on the very first sighting of a category.
+        const known = journalDir
+          ? loadIssues(journalDir).issues.some((issue) => issue && issue.category === verdict.category)
+          : true
+        write(journalDir, {
+          category: verdict.category,
+          severity: verdict.severity,
+          tool: toolName,
+          agent: agentNameOf(agent),
+          excerpt: excerptOf(text),
+          sessionId,
+          source: 'auto',
+        })
+        // A category never seen in the journal before is worth one chat notice.
+        if (!known) {
+          await notify(journalDir, {
+            type: 'issue',
+            category: verdict.category,
+            severity: verdict.severity,
+            tool: toolName,
+            excerpt: excerptOf(text),
+          })
+        }
+      }
+      // Stuck accounting counts every call, failing or not.
+      const args = exec && exec.arguments != null ? exec.arguments : exec && exec.args
+      const state = stuck.record({ sessionId, tool: toolName, args, isError, now: Date.now() })
+      for (const reason of stuckReasons(state, { tool: toolName, now: Date.now(), stuckToolCalls, stuckMinutes, repeatThreshold })) {
+        await notify(journalDir, { type: 'stuck', sessionId, ...reason })
+      }
     }))
 
     /* ---- agent errors ---- */
@@ -543,6 +697,9 @@ export function apply(ctx, config = {}) {
       const session = payload && payload.session ? payload.session : payload
       const agent = payload && payload.agent ? payload.agent : null
       const id = sessionIdOfSession(session) || sessionIdOf(session, agent)
+      // The user watches the root session; every notice goes there.
+      const parent = session && session.header ? session.header.parentSession : null
+      rememberRootSession(id, parent)
       if (agent && id) {
         try {
           sessionIdByAgent.set(agent, id)
@@ -575,6 +732,8 @@ export function apply(ctx, config = {}) {
       try {
         const session = payload && payload.session ? payload.session : payload
         const sessionId = sessionIdOfSession(session)
+        // Stuck accounting is per session: forgetting it here stops the leak.
+        if (sessionId) stuck.forget(sessionId)
         const cwd = session && session.header && typeof session.header.cwd === 'string' ? session.header.cwd : pinnedCwd
         if (cwd) rememberWorkspace(cwd)
         const journalDir = dirFor({})

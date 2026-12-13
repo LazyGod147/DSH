@@ -1,5 +1,15 @@
 # Observer: records failures and frictions into a local journal without doing any work itself.
 - insert:
-    - id: observer
-      name: '@local/dsh-observer'
-      config: {}
+      - id: observer
+        name: '@local/dsh-observer'
+        config:
+          # Chat notices about a new problem and about a stuck session.
+          notify: true
+          # Send notices into the root session only (the one the user watches).
+          notifyRootOnly: true
+          # Stuck detector: more than N tool calls in one session.
+          stuckToolCalls: 60
+          # Stuck detector: more than N minutes since the first tool call.
+          stuckMinutes: 20
+          # Stuck detector: the same tool + arguments failing N times in a row.
+          repeatThreshold: 3
