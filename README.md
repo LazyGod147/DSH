@@ -245,6 +245,10 @@ node "<WS>\closerouter-billing\test-normalize.mjs"
   Ключ чужой не переиспользуй: **баланс не переносится**.
 - **Аккаунт DeepSeek-платформы** — необязательно (модели `deepseek/*` идут через CloseRouter).
 - **GitHub CLI (`gh`)** — необязательно, только для `deploy-setup` и работы с репозиторием.
+  Ставится `winget install --id GitHub.cli` (нужны расширенные права), затем один раз
+  `gh auth login` (GitHub.com → HTTPS → вход через браузер). Проверка: `gh auth status`.
+  После установки `gh.exe` лежит в `C:\Program Files\GitHub CLI\` и попадает в системный PATH —
+  но уже запущенный DSH увидит его только после перезапуска.
 - **Git** в PATH (агентская оболочка его иногда не видит — вызывай полным путём
   `& "C:\Program Files\Git\cmd\git.exe"`).
 
