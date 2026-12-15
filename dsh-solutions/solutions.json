@@ -90,5 +90,15 @@
     "solution": "Повторить установку пакета в профиль с расширением прав (sandbox_permissions: danger-full-access) — из-под песочницы pnpm не может открыть store-БД. После установки не забыть добавить имя пакета в dsh.profile.bundles в ~/.dsh/profiles/desktop/package.json, иначе DSH его не загрузит.",
     "confirmedAt": "2026-12-13",
     "source": "session-b642a578"
+  },
+  {
+    "id": "deepseek-v4-pro-no-vision-gateway-blank",
+    "match": "image_url|image_tokens|read_image|as an image",
+    "tools": [],
+    "category": "tool_error",
+    "symptom": "Шлюз CloseRouter НЕ валидирует vision: deepseek-v4-pro принимает image_url и отвечает 200, но картинку не видит — галлюцинирует цвет (например на красном PNG отвечает «beige»). Ответ 200 у pro НЕ означает наличие vision.",
+    "solution": "Не доверять HTTP 200 от deepseek-v4-pro при запросе с картинкой: признак реального vision — правильный цвет/пространственное описание и резкий скачок prompt_tokens (с картинкой ~200 против ~20 без). Картинки направлять только в модели с vision: deepseek-v4.1-flash(-1214/-1017) и gemini-flash.",
+    "confirmedAt": "2026-12-15",
+    "source": "v1214-live-test"
   }
 ]
