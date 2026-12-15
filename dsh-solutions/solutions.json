@@ -100,5 +100,18 @@
     "solution": "Не доверять HTTP 200 от deepseek-v4-pro при запросе с картинкой: признак реального vision — правильный цвет/пространственное описание и резкий скачок prompt_tokens (с картинкой ~200 против ~20 без). Картинки направлять только в модели с vision: deepseek-v4.1-flash(-1214/-1017) и gemini-flash.",
     "confirmedAt": "2026-12-15",
     "source": "v1214-live-test"
+  },
+  {
+    "id": "web-search-402-direct-deepseek-balance",
+    "match": "DeepSeek API error \\(HTTP 402\\)|Insufficient Balance",
+    "tools": [
+      "web_search",
+      "web_fetch"
+    ],
+    "category": "tool_error",
+    "symptom": "web_search падает с «DeepSeek API error (HTTP 402): Insufficient Balance» — у инструмента кончился баланс на ПРЯМОМ аккаунте DeepSeek (api.deepseek.com), который не связан со шлюзом CloseRouter.",
+    "solution": "Не путать с балансом CloseRouter: проверить его через closerouter_billing (если там деньги есть, а 402 остаётся — дело в прямом ключе DeepSeek). Варианты: пополнить прямой DeepSeek-аккаунт либо не использовать web_search, а ходить через шлюз иные (web_fetch напрямую по URL).",
+    "confirmedAt": "2026-12-15",
+    "source": "session-309e049d"
   }
 ]
