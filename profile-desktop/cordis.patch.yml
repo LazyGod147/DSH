@@ -603,3 +603,39 @@
     selectedDefault: dev-lead-cheap
 - id: autotier
   disabled: true
+
+# Tuned anti-loop thresholds: the bundle defaults (15 min / 60 tool calls) cut
+# legitimate long tasks short. Detection core (perTarget, maxFailures) is kept.
+- id: repeat-tool-guard
+  name: dsh-plugin-repeat-tool-guard
+  config:
+    perTarget: 4
+    maxFailures: 2
+    maxToolCallsPerTurn: 150
+    maxFetchesPerTurn: 40
+    maxTurnMinutes: 120
+    maxFetchesPerHour: 120
+
+# Darwin sentinel: read-only mining of session logs (retry clusters, tool-error
+# clusters, interrupted turns, wasted tokens) into structured problem tickets.
+- id: darwin-sentinel
+  name: dsh-darwin-sentinel
+  config:
+    autoScan: false
+    lookbackSessions: 30
+
+# Observer: records failures and frictions into a local journal without doing any work itself.
+# journalDir is REQUIRED and must be an absolute path of YOUR workspace: without it the
+# journal follows the session cwd and scatters across projects.
+- insert:
+    - id: observer
+      name: '@local/dsh-observer'
+      config:
+        notify: true
+        notifyRootOnly: true
+        targetSessionTitle: 'Проблемы DSH'
+        targetSessionWorkspace: 'C:/Users/<USER>/Documents/deepseek-harness/default-workspace'
+        journalDir: 'C:/Users/<USER>/Documents/deepseek-harness/default-workspace/dsh-observations'
+        stuckToolCalls: 60
+        stuckMinutes: 20
+        repeatThreshold: 3

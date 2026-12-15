@@ -6,15 +6,26 @@
       "bundles": [
         "@deepseek-ai/dsh-base",
         "@deepseek-ai/dsh-web-app",
+        "@deepseek-ai/dsh-desktop-host",
         "@local/dsh-closerouter-billing",
         "@local/dsh-dev-team-preset",
-        "dsh-autotier"
+        "dsh-autotier",
+        "@local/dsh-efficiency-tools",
+        "@local/dsh-observer",
+        "dsh-darwin-sentinel",
+        "dsh-plugin-repeat-tool-guard",
+        "@deepseek-ai/dsh-client-ui-connectors",
+        "@deepseek-ai/dsh-experimental-plugin-market-bundle"
       ]
     }
   },
   "dependencies": {
     "@local/dsh-closerouter-billing": "link:C:/Users/<USER>/Documents/deepseek-harness/default-workspace/closerouter-billing",
     "@local/dsh-dev-team-preset": "link:C:/Users/<USER>/Documents/deepseek-harness/default-workspace/dev-team-preset",
-    "dsh-autotier": "^0.2.25"
+    "@local/dsh-efficiency-tools": "link:C:/Users/<USER>/Documents/deepseek-harness/default-workspace/dsh-efficiency-tools",
+    "@local/dsh-observer": "link:C:/Users/<USER>/Documents/deepseek-harness/default-workspace/dsh-observer",
+    "dsh-autotier": "^0.2.25",
+    "dsh-darwin-sentinel": "0.1.1",
+    "dsh-plugin-repeat-tool-guard": "1.1.1"
   }
 }
