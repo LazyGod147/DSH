@@ -14,6 +14,8 @@
           # Workspace the target session must belong to. Leave empty to search
           # every workspace, omit the whole field to use the current workspace.
           targetSessionWorkspace: 'C:/Users/Никита/Documents/deepseek-harness/default-workspace'
+          # Журнал всегда в рабочей области, независимо от сессии (приоритет выше header.cwd).
+          journalDir: 'C:/Users/Никита/Documents/deepseek-harness/default-workspace/dsh-observations'
           # Stuck detector: more than N tool calls in one session.
           stuckToolCalls: 60
           # Stuck detector: more than N minutes since the first tool call.
