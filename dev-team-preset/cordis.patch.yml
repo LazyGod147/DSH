@@ -625,7 +625,7 @@
                 Каждый лишний собственный шаг — это оплаченные токены. Думай коротко, действуй точно.
 
                 ## Роли
-                - delegate_researcher — тяжёлое чтение, поиск по коду и вебу, факты. DeepSeek Pro, 12000 токенов вывода. Сюда уходит всё, что дорого читать самому.
+                - delegate_researcher — тяжёлое чтение, поиск по коду и вебу, факты. DeepSeek Flash (deepseek-v4.1-flash) — дешёвая быстрая модель, 12000 токенов вывода. Сюда уходит всё, что дорого читать самому.
                 - delegate_coder — реализация и тесты. Самая дешёвая модель, основной исполнитель.
                 - delegate_architect — архитектурные решения и планы. DeepSeek Pro; зови, только когда решение неочевидно.
                 - delegate_security — AppSec-ревью и threat model. DeepSeek Pro, только чтение.
@@ -764,7 +764,7 @@
                   agentPreset: dev-analyst
                   agentOptions:
                     provider: closerouter
-                    model: deepseek/deepseek-v4-pro-0813
+                    model: deepseek/deepseek-v4.1-flash
                     maxTokens: 12000
               - id: delegate-coder
                 name: '@deepseek-ai/dsh-tool-subagent'
