@@ -127,11 +127,13 @@ test('the notice carries both amounts and a summary within 120 characters', () =
 })
 
 // ---- 6. the settings file ----------------------------------------------
-test('the settings file round-trips and defaults to 0.5 when absent', () => {
+test('the settings file round-trips and defaults to 0 (brake off) when absent', () => {
   const dir = tempDir()
   try {
-    assert.equal(loadConfig(dir).taskLimitUsd, 0.5, 'a missing file yields the default cap')
-    assert.equal(DEFAULT_TASK_LIMIT_USD, 0.5)
+    assert.equal(loadConfig(dir).taskLimitUsd, 0, 'a missing file yields the default: brake off')
+    assert.equal(DEFAULT_TASK_LIMIT_USD, 0)
+    assert.equal(isActiveLimit(DEFAULT_TASK_LIMIT_USD), false, 'the default cap does not stop work')
+    assert.equal(decideTaskBudget({ spentUsd: 99, limitUsd: DEFAULT_TASK_LIMIT_USD }).over, false)
 
     const saved = saveConfig({ taskLimitUsd: 1.25 }, dir)
     assert.equal(saved.taskLimitUsd, 1.25)

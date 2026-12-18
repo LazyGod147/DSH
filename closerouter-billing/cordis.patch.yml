@@ -15,5 +15,6 @@
         # Жёсткий бюджет на задачу в USD: ход обрывается, лид получает уведомление.
         # Рабочее значение живёт в budget.config.json (инструмент closerouter_budget),
         # это лишь запасной вариант, когда файла нет. 0 выключает тормоз.
-        taskLimitUsd: 0.5
+        # По умолчанию тормоз ВЫКЛЮЧЕН; включить вручную: closerouter_budget с limit_usd > 0.
+        taskLimitUsd: 0
         budgetEnabled: true

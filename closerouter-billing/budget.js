@@ -22,8 +22,8 @@ const fs = () => builtin('node:fs')
 
 /** Settings file kept next to the plugin sources. */
 export const CONFIG_FILE = 'budget.config.json'
-/** Default per-task cap in USD; mirrors `cordis.patch.yml`. */
-export const DEFAULT_TASK_LIMIT_USD = 0.5
+/** Default per-task cap in USD; 0 = brake off. Mirrors `cordis.patch.yml` and `index.js`. */
+export const DEFAULT_TASK_LIMIT_USD = 0
 /** `source.summary` of a delivered notice is cut by the session format at 120 characters. */
 export const SUMMARY_LIMIT = 120
 /** `source.kind` must stay in the registered MessageSourceMap. */

@@ -802,7 +802,7 @@ export function apply(ctx, config = {}) {
     } catch (error) {
       warn('budget-config', error)
     }
-    return options.taskLimitUsd ?? 0.5
+    return options.taskLimitUsd ?? 0
   }
 
   /** Open a task with the current lifetime spend as its baseline. */
