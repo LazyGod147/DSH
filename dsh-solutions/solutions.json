@@ -139,5 +139,68 @@
     "solution": "Решение, проверенное на практике: пушить не через git, а через gh api (он ходит HTTP напрямую, песочница не мешает). Для изменения файла: gh api repos/<owner>/<repo>/contents/<path> -X PUT с JSON {message, content(base64), branch}. Для новой ветки сначала POST repos/<o>/<r>/git/refs {ref, sha}. Так можно обойтись БЕЗ danger-full-access. Git-операции через gh api требуют ручной сборки дерева, поэтому для больших наборов изменений проще один раз поднять права.",
     "confirmedAt": "2026-12-16",
     "source": "live-test-session"
+  },
+  {
+    "id": "chrome-headless-min-window-500",
+    "match": "headless Chrome (--window-size|--screenshot) обрезает|элемент не виден|--dump-dom любая ширина меньше 500",
+    "tools": [
+      "pwsh",
+      "delegate_designer"
+    ],
+    "category": "verification_artifact",
+    "symptom": "Проверка вёрстки через headless Chrome с --window-size меньше 500px даёт ложный результат: window.innerWidth всё равно 500 (минимальная ширина окна Chrome), поэтому правый край макета обрезается в --screenshot и элементы «пропадают». --dump-dom при этом тоже рапортует innerWidth=500.",
+    "solution": "Не доверять ширине меньше 500 в headless Chrome. Для мобильной вёрстки мерить в iframe нужной ширины внутри страницы-обёртки (iframe width=412px, замеры через contentWindow.getComputedStyle) и проверять document.documentElement.scrollWidth <= ширины. Только после этого делать --screenshot с --window-size >= 500.",
+    "confirmedAt": "2026-12-17",
+    "source": "session-tutornote-journal"
+  },
+  {
+    "id": "android-version-date-only-blocks-update",
+    "match": "версия сборки не меняется|обновление не приходит|versionName.*date|не предлагает обновление",
+    "tools": [
+      "pwsh",
+      "delegate_coder"
+    ],
+    "category": "ci_versioning",
+    "symptom": "Автообновление Android-приложения не срабатывает: versionName собирается только из даты (1.0.$(date +%Y%m%d)), поэтому несколько сборок за один день получают одинаковую версию. Сравнение версий видит равенство и не предлагает установку, хотя APK на сервере уже новый.",
+    "solution": "Короткая читаемая схема: 1.<run_number>.<номер сборки за сегодня> (напр. 1.35.1 → 1.36.2). Среднее число уникально для каждой сборки, третье считают через gh api по runs за сутки. versionCode при этом НЕ трогать: держать ГГГГММДДЧЧ (2026121621) — он монотонно растёт, влезает в int32 (лимит 2147483647) и не меньше значений на устройствах; 12 цифр (ГГГГММДДЧЧММ) переполнят int32, а секунды эпохи (1.7e9) МЕНЬШЕ прежних 2.0e9 и Android отклонит установку как понижение версии. На сервере versionCode брать из формы, а не из последнего сегмента строки версии (иначе \"1.0.20261216.33\" даёт code=33).",
+    "confirmedAt": "2026-12-17",
+    "source": "session-tutornote-journal"
+  },
+  {
+    "id": "pip-temp-dirs-deny-ace",
+    "match": "could not open directory '(\\.tmp_pip|pip-build-tracker|pip-install-|pip-target-|pip-unpack-|pip-ephem-wheel-cache)|Access is denied.*\\bpip-",
+    "tools": [
+      "pwsh"
+    ],
+    "category": "sandbox_denied",
+    "symptom": "В корне репозитория остаются каталоги от pip (.tmp_pip, pip-install-*, pip-target-*, pip-unpack-*, pip-ephem-wheel-cache-*, pip-build-tracker-*) с унаследованным DENY-ACE для группы «Все» (S-1-1-0). git и любой процесс получают Permission denied / Access is denied, обычное удаление и icacls /remove:d не помогают; наблюдатель DSH помечает это как sandbox_denied, хотя это реальные NTFS-права.",
+    "solution": "Расширять sandbox бесполезно. Для каждого каталога в корне: takeown /f <dir> /r /d Y, затем icacls <dir> /reset /t /c /q, затем rmdir /s /q <dir> — одной командой pwsh с sandbox_permissions danger-full-access. Профилактика: в .gitignore добавить '.tmp_pip/' и 'pip-*/', pip запускать с --target/--cache-dir вне репозитория.",
+    "confirmedAt": "2026-12-18",
+    "source": "TutorNote: 6 каталогов pip-* с DENY-ACE, git status падал с Permission denied; вылечено takeown+icacls /reset+rmdir"
+  },
+  {
+    "id": "repeat-tool-guard-bing-search",
+    "match": "repeat-tool-guard|being requested repeatedly with only cosmetic changes",
+    "tools": [
+      "web_fetch",
+      "web_search"
+    ],
+    "category": "tool_error",
+    "symptom": "Агент (обычно субагент-исследователь) повторяет web_fetch к www.bing.com/search с косметическими правками запроса; repeat-tool-guard блокирует вызов, повторы жгут токены без результата.",
+    "solution": "Прекратить fetch к страницам поисковиков: bing.com/search через web_fetch не отдаёт результатов. Использовать web_search с 2-3 разными формулировками; при пустом результате честно писать «данных не найдено». Субагенту в задании сразу ставить лимит веб-вызовов и требовать отчёт даже неполным.",
+    "confirmedAt": "2026-12-18",
+    "source": "Сессия субагента market-analyst: 3 повтора web_fetch bing.com/search подряд, все отклонены guard-ом"
+  },
+  {
+    "id": "closerouter-has-no-search-api",
+    "match": "Insufficient Balance|402|web_search|api\\.deepseek\\.com/v1/tools",
+    "tools": [
+      "web_search"
+    ],
+    "category": "tool_error",
+    "symptom": "web_search падает с 402 Insufficient Balance: инструмент ходит на ПРЯМОЙ DeepSeek Search API (api.deepseek.com/v1/tools/search), а не через шлюз. CloseRouter поиск НЕ проксирует.",
+    "solution": "Проверено: api.closerouter.dev/v1/tools и /v1/search дают 404, серверный web_search через модель игнорируется — перенаправить поиск на CloseRouter нельзя. Рабочее решение: плагин @240xu/dsh-websearch (агрегатор, id провайдера unified) — без ключа работают DuckDuckGo, SearXNG, Exa, Parallel. Ставится в профиль, добавляется в dsh.profile.bundles, в профильном cordis.patch.yml задать строку web с searchProvider: unified и fetchProvider: http (fetch оставляем локальный http, НЕ unified-fetch — он ходит через сторонний r.jina.ai). Оба поля обязательны, иначе WEB_PROVIDER_AMBIGUOUS.",
+    "confirmedAt": "2026-12-19",
+    "source": "live-test-session"
   }
 ]
