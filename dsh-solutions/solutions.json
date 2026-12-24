@@ -202,5 +202,15 @@
     "solution": "Проверено: api.closerouter.dev/v1/tools и /v1/search дают 404, серверный web_search через модель игнорируется — перенаправить поиск на CloseRouter нельзя. Рабочее решение: плагин @240xu/dsh-websearch (агрегатор, id провайдера unified) — без ключа работают DuckDuckGo, SearXNG, Exa, Parallel. Ставится в профиль, добавляется в dsh.profile.bundles, в профильном cordis.patch.yml задать строку web с searchProvider: unified и fetchProvider: http (fetch оставляем локальный http, НЕ unified-fetch — он ходит через сторонний r.jina.ai). Оба поля обязательны, иначе WEB_PROVIDER_AMBIGUOUS.",
     "confirmedAt": "2026-12-19",
     "source": "live-test-session"
+  },
+  {
+    "id": "repeat-tool-guard-token-limits",
+    "match": "repeat-tool-guard.*(billed|total) tokens|ending the turn|tool call aborted before dispatch",
+    "tools": [],
+    "category": "tool_error",
+    "symptom": "Ход обрывается с «repeat-tool-guard: this turn/hour has used billed tokens N > M; ending the turn». Это НЕ буксовка: сработал токенный лимит плагина, который в профиле не задан и берёт дефолт 2M за ход / 4M за час.",
+    "solution": "У repeat-tool-guard ЧЕТЫРЕ токенных лимита, все отключаются нулём: maxBilledTokensPerTurn, maxTotalTokensPerTurn, maxBilledTokensPerHour, maxTotalTokensPerHour (дефолты 2M/40M/4M/50M). У нас они выставлены в 0 — работа с большим контекстом не режется. Анти-буксовка при этом жива: perTarget 4, maxFailures 2, maxIdenticalCalls 6, maxToolCallsPerTurn 150, maxFetchesPerTurn 40, maxTurnMinutes 120. Конфиг профиля переопределяется ЦЕЛИКОМ — при правке блока перечисляй все 12 полей.",
+    "confirmedAt": "2026-12-24",
+    "source": "session-KKT_Service"
   }
 ]
